@@ -42,15 +42,35 @@ export class AuthController {
     return this.config.get('NODE_ENV', { infer: true }) === NodeEnv.Production;
   }
 
+  /**
+   * Attributes every auth cookie is set *and* cleared with.
+   *
+   * `sameSite` has to differ by environment. In development the API and the app
+   * are both on `localhost`, which the browser treats as the same site, so `lax`
+   * works and `none` would not — `none` requires `Secure`, and there is no TLS
+   * on localhost.
+   *
+   * In production they are separate origins (Vercel and wherever the API runs),
+   * making every API call cross-site. A `lax` cookie is silently dropped by the
+   * browser on a cross-site fetch: login returns 200 with a user body, no cookie
+   * is stored, and the next guarded page bounces back to /auth. `none` is what
+   * permits it, and it is strictly more permissive than `lax`, so the Google
+   * OAuth redirect the old comment worried about still works.
+   */
   private cookieOptions(expires: Date): CookieOptions {
+    return { ...this.baseCookieOptions(), expires };
+  }
+
+  private baseCookieOptions(): CookieOptions {
+    const crossSite = this.isProduction;
+
     return {
       httpOnly: true,
-      // Lax rather than Strict: Strict would drop the cookie on the redirect
-      // back from Google, breaking OAuth sign-in.
-      sameSite: 'lax',
-      secure: this.isProduction,
+      sameSite: crossSite ? 'none' : 'lax',
+      // Not merely tied to production by coincidence: SameSite=None is rejected
+      // by browsers unless the cookie is also Secure.
+      secure: crossSite,
       path: '/',
-      expires,
     };
   }
 
@@ -73,12 +93,9 @@ export class AuthController {
   }
 
   private clearAuthCookies(response: Response): void {
-    const options: CookieOptions = {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: this.isProduction,
-      path: '/',
-    };
+    // Must match how they were set, attribute for attribute — a browser will
+    // not clear a SameSite=None cookie with a Lax clear.
+    const options = this.baseCookieOptions();
 
     response.clearCookie(ACCESS_TOKEN_COOKIE, options);
     response.clearCookie(REFRESH_TOKEN_COOKIE, options);
