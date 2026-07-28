@@ -1,0 +1,635 @@
+// Laterr application schema.
+//
+// Ported from the Lovable build's Supabase migrations. Three things that lived
+// in Postgres there now live in application code instead:
+//
+//   * Row Level Security — every policy is re-implemented as a Nest guard plus
+//     repository-level actor scoping. See docs/authorization-matrix.md. There
+//     is no database-side backstop anymore.
+//   * auth.users — Supabase owned identity. The `User` model below replaces it;
+//     every FK that pointed at auth.users(id) now points at users.id.
+//   * Trigger functions — tg_set_updated_at becomes @updatedAt; the other three
+//     (handle_new_user, tg_workspace_add_owner, tg_role_requests_user_update_guard)
+//     become service-layer logic.
+//
+// CHECK constraints are not expressible in Prisma schema. The ones that protect
+// a real invariant are re-added as raw SQL at the end of the initial migration
+// and mirrored in DTO validation.
+
+// moduleFormat must be "cjs": NestJS compiles to CommonJS, and the ESM output
+// uses `import.meta.url`, which trips Node's module-syntax detection and makes
+// it re-parse the emitted CJS file as ESM ("exports is not defined").
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  runtime      = "nodejs"
+  moduleFormat = "cjs"
+}
+
+// Prisma 7 takes no `url` here. Migrations read DATABASE_URL_UNPOOLED from
+// prisma.config.ts; the running app passes the pooled URL to the Neon driver
+// adapter in PrismaService.
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/// 'owner' was added by a later migration than the other three.
+enum AppRole {
+  admin
+  member
+  executive_staff
+  owner
+
+  @@map("app_role")
+}
+
+enum PersonaType {
+  individual
+  creator
+  artist
+  family
+  enterprise
+
+  @@map("persona_type")
+}
+
+enum PlanTier {
+  trial
+  individual
+  family
+  business
+  enterprise
+
+  @@map("plan_tier")
+}
+
+enum SubStatus {
+  trialing
+  active
+  past_due
+  canceled
+  incomplete
+
+  @@map("sub_status")
+}
+
+enum ScheduleCategory {
+  meeting
+  payment
+  flight
+  sports
+  task
+
+  @@map("schedule_category")
+}
+
+enum ScheduleStatus {
+  upcoming
+  done
+  cancelled
+  rescheduled
+
+  @@map("schedule_status")
+}
+
+enum RoleRequestStatus {
+  pending
+  approved
+  denied
+  cancelled
+
+  @@map("role_request_status")
+}
+
+enum WorkspaceKind {
+  family
+  enterprise
+
+  @@map("workspace_kind")
+}
+
+enum WorkspaceRole {
+  owner
+  admin
+  member
+
+  @@map("workspace_role")
+}
+
+enum WorkspaceInviteStatus {
+  pending
+  accepted
+  revoked
+  expired
+
+  @@map("workspace_invite_status")
+}
+
+enum EventLocationType {
+  google_meet
+  zoom
+  phone
+  in_person
+  custom
+
+  @@map("event_location_type")
+}
+
+enum EventKind {
+  one_on_one
+  group
+  collective
+  round_robin
+
+  @@map("event_kind")
+}
+
+enum BookingStatus {
+  confirmed
+  cancelled
+  rescheduled
+  no_show
+  completed
+
+  @@map("booking_status")
+}
+
+enum QuestionType {
+  text
+  textarea
+  select
+  checkbox
+  phone
+
+  @@map("question_type")
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+/// Replaces Supabase's auth.users. Holds only credentials and identity; every
+/// user-facing attribute lives on Profile, matching the original split.
+model User {
+  id              String    @id @default(uuid()) @db.Uuid
+  email           String    @unique
+  /// Argon2id. Null for accounts created purely through Google OAuth.
+  passwordHash    String?   @map("password_hash")
+  googleId        String?   @unique @map("google_id")
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  profile              Profile?
+  subscription         Subscription?
+  roles                UserRole[]
+  refreshTokens        RefreshToken[]
+  schedules            Schedule[]
+  followups            Followup[]
+  eventTypes           EventType[]
+  eventQuestions       EventQuestion[]
+  availabilitySchedules AvailabilitySchedule[]
+  availabilityRules    AvailabilityRule[]
+  dateOverrides        DateOverride[]
+  bookings             Booking[]
+  bookingRequests      BookingRequest[]
+  ownedWorkspaces      Workspace[]
+  workspaceMemberships WorkspaceMember[]
+  sentInvites          WorkspaceInvite[]
+  roleRequests         RoleRequest[]      @relation("RoleRequestSubject")
+  roleRequestDecisions RoleRequest[]      @relation("RoleRequestDecider")
+
+  @@map("users")
+}
+
+/// Rotating refresh tokens. Only the hash is stored, so a database read cannot
+/// mint a session. `revokedAt` + `replacedById` give reuse detection: if a
+/// token that was already rotated is presented again, the whole chain is
+/// treated as compromised and revoked.
+model RefreshToken {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @map("user_id") @db.Uuid
+  tokenHash    String    @unique @map("token_hash")
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(6)
+  replacedById String?   @map("replaced_by_id") @db.Uuid
+  userAgent    String?   @map("user_agent")
+  ipAddress    String?   @map("ip_address")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+model Profile {
+  id          String      @id @db.Uuid
+  username    String?     @unique
+  displayName String?     @map("display_name")
+  avatarUrl   String?     @map("avatar_url")
+  persona     PersonaType @default(individual)
+  timezone    String?     @default("UTC")
+  /// Never exposed in any public projection — see docs/authorization-matrix.md.
+  phone       String?
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [id], references: [id], onDelete: Cascade)
+
+  @@map("profiles")
+}
+
+model UserRole {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  role      AppRole
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, role])
+  @@map("user_roles")
+}
+
+model Subscription {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String    @unique @map("user_id") @db.Uuid
+  plan             PlanTier  @default(trial)
+  status           SubStatus @default(trialing)
+  seats            Int       @default(1)
+  stripeCustomerId String?   @map("stripe_customer_id")
+  stripeSubId      String?   @map("stripe_sub_id")
+  renewsAt         DateTime? @map("renews_at") @db.Timestamptz(6)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("subscriptions")
+}
+
+// ---------------------------------------------------------------------------
+// Generic schedules (meetings, payments, flights, sports, tasks)
+// ---------------------------------------------------------------------------
+
+model Schedule {
+  id          String           @id @default(uuid()) @db.Uuid
+  userId      String           @map("user_id") @db.Uuid
+  category    ScheduleCategory
+  title       String
+  description String?
+  startsAt    DateTime         @map("starts_at") @db.Timestamptz(6)
+  endsAt      DateTime?        @map("ends_at") @db.Timestamptz(6)
+  location    String?
+  meetingUrl  String?          @map("meeting_url")
+  provider    String?
+  amount      Decimal?         @db.Decimal(12, 2)
+  currency    String?          @default("USD")
+  recipient   String?
+  flightNo    String?          @map("flight_no")
+  teamName    String?          @map("team_name")
+  status      ScheduleStatus   @default(upcoming)
+  /// Never functioned as an access boundary in the original — the policy that
+  /// referenced it was a tautology and was later removed. UI hint only.
+  confidential Boolean         @default(false)
+  notes       String?
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  followups Followup[]
+
+  @@index([userId, startsAt(sort: Desc)], map: "schedules_user_starts_idx")
+  @@map("schedules")
+}
+
+model Followup {
+  id           String   @id @default(uuid()) @db.Uuid
+  scheduleId   String   @map("schedule_id") @db.Uuid
+  userId       String   @map("user_id") @db.Uuid
+  message      String
+  quickReplies Json?    @map("quick_replies")
+  userReply    String?  @map("user_reply")
+  aiReply      String?  @map("ai_reply")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  schedule Schedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("followups")
+}
+
+// ---------------------------------------------------------------------------
+// Calendly-style scheduling
+// ---------------------------------------------------------------------------
+
+model EventType {
+  id               String            @id @default(uuid()) @db.Uuid
+  ownerId          String            @map("owner_id") @db.Uuid
+  name             String
+  slug             String
+  description      String?
+  color            String            @default("#4f6bff")
+  durationMinutes  Int               @default(30) @map("duration_minutes")
+  kind             EventKind         @default(one_on_one)
+  locationType     EventLocationType @default(google_meet) @map("location_type")
+  locationDetails  String?           @map("location_details")
+  bufferBeforeMin  Int               @default(0) @map("buffer_before_min")
+  bufferAfterMin   Int               @default(0) @map("buffer_after_min")
+  minNoticeMin     Int               @default(60) @map("min_notice_min")
+  rollingDays      Int               @default(60) @map("rolling_days")
+  slotIncrementMin Int               @default(15) @map("slot_increment_min")
+  capacity         Int               @default(1)
+  isActive         Boolean           @default(true) @map("is_active")
+  isHidden         Boolean           @default(false) @map("is_hidden")
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner     User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  questions EventQuestion[]
+  bookings  Booking[]
+
+  @@unique([ownerId, slug])
+  @@index([ownerId], map: "event_types_owner_idx")
+  @@index([ownerId, slug], map: "event_types_slug_idx")
+  @@map("event_types")
+}
+
+model EventQuestion {
+  id          String       @id @default(uuid()) @db.Uuid
+  eventTypeId String       @map("event_type_id") @db.Uuid
+  ownerId     String       @map("owner_id") @db.Uuid
+  label       String
+  qtype       QuestionType @default(text)
+  options     Json?
+  isRequired  Boolean      @default(false) @map("is_required")
+  position    Int          @default(0)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  eventType EventType       @relation(fields: [eventTypeId], references: [id], onDelete: Cascade)
+  owner     User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  answers   BookingAnswer[]
+
+  @@index([eventTypeId], map: "event_questions_event_idx")
+  @@map("event_questions")
+}
+
+model AvailabilitySchedule {
+  id        String   @id @default(uuid()) @db.Uuid
+  ownerId   String   @map("owner_id") @db.Uuid
+  name      String   @default("Working hours")
+  timezone  String   @default("UTC")
+  isDefault Boolean  @default(true) @map("is_default")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  rules AvailabilityRule[]
+
+  @@index([ownerId], map: "availability_schedules_owner_idx")
+  @@map("availability_schedules")
+}
+
+model AvailabilityRule {
+  id         String @id @default(uuid()) @db.Uuid
+  scheduleId String @map("schedule_id") @db.Uuid
+  ownerId    String @map("owner_id") @db.Uuid
+  /// 0 = Sunday .. 6 = Saturday.
+  weekday    Int
+  /// Minutes from local midnight, 0..1440. endMin must exceed startMin.
+  startMin   Int    @map("start_min")
+  endMin     Int    @map("end_min")
+
+  schedule AvailabilitySchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+  owner    User                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([scheduleId], map: "availability_rules_schedule_idx")
+  @@map("availability_rules")
+}
+
+model DateOverride {
+  id        String   @id @default(uuid()) @db.Uuid
+  ownerId   String   @map("owner_id") @db.Uuid
+  theDate   DateTime @map("the_date") @db.Date
+  isClosed  Boolean  @default(true) @map("is_closed")
+  startMin  Int?     @map("start_min")
+  endMin    Int?     @map("end_min")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@unique([ownerId, theDate])
+  @@index([ownerId, theDate], map: "date_overrides_owner_date_idx")
+  @@map("date_overrides")
+}
+
+model Booking {
+  id              String            @id @default(uuid()) @db.Uuid
+  eventTypeId     String            @map("event_type_id") @db.Uuid
+  hostId          String            @map("host_id") @db.Uuid
+  inviteeName     String            @map("invitee_name")
+  inviteeEmail    String            @map("invitee_email")
+  inviteeTimezone String            @default("UTC") @map("invitee_timezone")
+  startsAt        DateTime          @map("starts_at") @db.Timestamptz(6)
+  endsAt          DateTime          @map("ends_at") @db.Timestamptz(6)
+  status          BookingStatus     @default(confirmed)
+  locationType    EventLocationType @map("location_type")
+  locationDetails String?           @map("location_details")
+  meetingUrl      String?           @map("meeting_url")
+  notes           String?
+  /// The invitee's only credential for cancel/reschedule. Look bookings up by
+  /// this alone — pairing it with a caller-supplied id defeats the point.
+  cancelToken     String            @unique @map("cancel_token")
+  reminderSentAt  DateTime?         @map("reminder_sent_at") @db.Timestamptz(6)
+  cancelledAt     DateTime?         @map("cancelled_at") @db.Timestamptz(6)
+  cancelReason    String?           @map("cancel_reason")
+
+  rescheduledFromStartsAt DateTime? @map("rescheduled_from_starts_at") @db.Timestamptz(6)
+  rescheduledFromEndsAt   DateTime? @map("rescheduled_from_ends_at") @db.Timestamptz(6)
+  rescheduleReason        String?   @map("reschedule_reason")
+  rescheduledAt           DateTime? @map("rescheduled_at") @db.Timestamptz(6)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  eventType EventType       @relation(fields: [eventTypeId], references: [id], onDelete: Cascade)
+  host      User            @relation(fields: [hostId], references: [id], onDelete: Cascade)
+  answers   BookingAnswer[]
+
+  @@index([hostId], map: "bookings_host_idx")
+  @@index([eventTypeId, startsAt], map: "bookings_event_starts_idx")
+  @@index([cancelToken], map: "bookings_cancel_token_idx")
+  @@map("bookings")
+}
+
+model BookingAnswer {
+  id         String  @id @default(uuid()) @db.Uuid
+  bookingId  String  @map("booking_id") @db.Uuid
+  questionId String  @map("question_id") @db.Uuid
+  answer     String?
+
+  booking  Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  question EventQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId], map: "booking_answers_booking_idx")
+  @@map("booking_answers")
+}
+
+/// Freeform "request a time" submissions, separate from real Bookings.
+model BookingRequest {
+  id          String   @id @default(uuid()) @db.Uuid
+  hostId      String   @map("host_id") @db.Uuid
+  guestName   String   @map("guest_name")
+  guestEmail  String   @map("guest_email")
+  message     String?
+  preferredAt DateTime @map("preferred_at") @db.Timestamptz(6)
+  /// Plain text in the original, not an enum: 'pending' | 'accepted' | 'declined'.
+  status      String   @default("pending")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  host User @relation(fields: [hostId], references: [id], onDelete: Cascade)
+
+  @@index([hostId])
+  @@map("booking_requests")
+}
+
+// ---------------------------------------------------------------------------
+// Workspaces
+// ---------------------------------------------------------------------------
+
+model Workspace {
+  id        String        @id @default(uuid()) @db.Uuid
+  name      String
+  kind      WorkspaceKind @default(family)
+  ownerId   String        @map("owner_id") @db.Uuid
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner   User              @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  members WorkspaceMember[]
+  invites WorkspaceInvite[]
+
+  @@map("workspaces")
+}
+
+model WorkspaceMember {
+  id          String        @id @default(uuid()) @db.Uuid
+  workspaceId String        @map("workspace_id") @db.Uuid
+  userId      String        @map("user_id") @db.Uuid
+  role        WorkspaceRole @default(member)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+  @@index([workspaceId])
+  @@map("workspace_members")
+}
+
+model WorkspaceInvite {
+  id           String                @id @default(uuid()) @db.Uuid
+  workspaceId  String                @map("workspace_id") @db.Uuid
+  invitedEmail String                @map("invited_email")
+  role         WorkspaceRole         @default(member)
+  code         String                @unique
+  status       WorkspaceInviteStatus @default(pending)
+  invitedById  String                @map("invited_by") @db.Uuid
+  createdAt    DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt    DateTime              @map("expires_at") @db.Timestamptz(6)
+  acceptedAt   DateTime?             @map("accepted_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invitedBy User      @relation(fields: [invitedById], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+  @@index([invitedEmail])
+  @@map("workspace_invites")
+}
+
+// ---------------------------------------------------------------------------
+// Roles and platform administration
+// ---------------------------------------------------------------------------
+
+model RoleRequest {
+  id            String            @id @default(uuid()) @db.Uuid
+  userId        String            @map("user_id") @db.Uuid
+  requestedRole AppRole           @map("requested_role")
+  reason        String?
+  status        RoleRequestStatus @default(pending)
+  decisionNote  String?           @map("decision_note")
+  decidedById   String?           @map("decided_by") @db.Uuid
+  decidedAt     DateTime?         @map("decided_at") @db.Timestamptz(6)
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user      User  @relation("RoleRequestSubject", fields: [userId], references: [id], onDelete: Cascade)
+  decidedBy User? @relation("RoleRequestDecider", fields: [decidedById], references: [id])
+
+  @@index([userId], map: "idx_role_requests_user")
+  @@index([status], map: "idx_role_requests_status")
+  @@map("role_requests")
+}
+
+/// Single row, id = 1. Readable while logged out so maintenance mode and the
+/// broadcast banner work on public pages.
+model PlatformSettings {
+  id                 Int      @id @default(1)
+  maintenanceMode    Boolean  @default(false) @map("maintenance_mode")
+  maintenanceMessage String?  @map("maintenance_message")
+  broadcastActive    Boolean  @default(false) @map("broadcast_active")
+  broadcastTitle     String?  @map("broadcast_title")
+  broadcastBody      String?  @map("broadcast_body")
+  broadcastVariant   String   @default("info") @map("broadcast_variant")
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?  @map("updated_by") @db.Uuid
+
+  @@map("platform_settings")
+}
+
+model FeatureFlag {
+  key         String   @id
+  enabled     Boolean  @default(false)
+  description String?
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by") @db.Uuid
+
+  @@map("feature_flags")
+}
+
+model Announcement {
+  id          String    @id @default(uuid()) @db.Uuid
+  title       String
+  body        String
+  variant     String    @default("info")
+  active      Boolean   @default(true)
+  startsAt    DateTime  @default(now()) @map("starts_at") @db.Timestamptz(6)
+  endsAt      DateTime? @map("ends_at") @db.Timestamptz(6)
+  createdById String?   @map("created_by") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("announcements")
+}
+
+/// Append-only. Written by the server on privileged actions; never client-writable.
+model OwnerAuditLog {
+  id           String   @id @default(uuid()) @db.Uuid
+  actorId      String   @map("actor_id") @db.Uuid
+  action       String
+  targetUserId String?  @map("target_user_id") @db.Uuid
+  metadata     Json?
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([actorId])
+  @@index([createdAt])
+  @@map("owner_audit_log")
+}

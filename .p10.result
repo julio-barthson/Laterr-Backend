@@ -1,0 +1,149 @@
+api up
+
+web up
+
+-- 1. a stranger arrives --
+  PASS  GET / (200)
+  PASS  GET /pricing (200)
+  PASS  GET /faq (200)
+  PASS  GET /contact (200)
+  PASS  GET /terms (200)
+  PASS  GET /privacy (200)
+  PASS  GET /cookies (200)
+  PASS  GET /schedule-now (200)
+  PASS  the pitch is on the landing page
+
+-- 2. crawler directives --
+  PASS  GET /robots.txt (200)
+  PASS  robots allows the public site
+  PASS  robots keeps crawlers out of the app
+  PASS  robots hides token-addressed booking pages
+  PASS  robots points at the sitemap
+  PASS  GET /sitemap.xml (200)
+  PASS  sitemap lists the landing page
+  PASS  sitemap lists pricing
+  PASS  sitemap does not leak host booking pages
+  PASS  sitemap does not list the app
+
+-- 3. metadata --
+  PASS  pricing has a canonical
+  PASS  the canonical is absolute, so metadataBase resolved
+  PASS  open graph is emitted
+  PASS  twitter card is emitted
+  PASS  the title template applied
+  PASS  FAQ still emits structured data
+
+-- 4. signing up --
+     register status=500 body={"statusCode":500,"message":"Internal server error","error":"InternalServerError","path":"/api/auth/register","timestamp":"2026-07-27T20:35:30.129Z"}
+  FAIL  registration failed
+  FAIL  the dashboard opens — expected 200, got 307
+  PASS  an anonymous visitor is bounced from it (307)
+
+-- 5. capturing a schedule --
+  FAIL  the capture page opens — expected 200, got 307
+  FAIL  it offers natural language — body: /auth?next=%2Fschedules%2Fnew
+  FAIL  a schedule is created — expected 201, got 401
+  FAIL  no schedule id
+  FAIL  it appears in the list — expected 200, got 307
+  FAIL  the detail page opens — expected 200, got 308
+  FAIL  the detail page renders the title server-side — body: /schedules
+  FAIL  a schedule that is not yours 404s at the API — expected 404, got 401
+  FAIL  and the page still renders its chrome — expected 200, got 307
+
+-- 6. the check-in the detail page offers --
+  FAIL  a check-in can be saved — expected 201, got 401
+  FAIL  replying records both sides — expected 200, got 404
+  FAIL  the user reply is stored — body: {"statusCode":404,"message":"Cannot PATCH /api/followups//reply","error":"Not Found","path":"/api/followups//reply","timestamp":"2026-07-27T20:35:38.363Z"}
+  FAIL  and the AI reply, which the original discarded — body: {"statusCode":404,"message":"Cannot PATCH /api/followups//reply","error":"Not Found","path":"/api/followups//reply","timestamp":"2026-07-27T20:35:38.363Z"}
+  FAIL  it is listed back — body: {"statusCode":401,"message":"Unauthorized","error":"UnauthorizedException","path":"/api/followups","timestamp":"2026-07-27T20:35:39.805Z"}
+
+-- 7. becoming bookable --
+  FAIL  availability is published — expected 200, got 401
+  FAIL  an event type is published — expected 201, got 401
+  FAIL  the public host page renders for a stranger — expected 200, got 308
+  FAIL  and the event page — expected 200, got 308
+
+-- 8. a stranger books --
+  FAIL  a booking is made without an account — expected 201, got 404
+  FAIL  the invitee's own page opens with just the token — expected 200, got 308
+  FAIL  and is noindex, because the URL is a credential — body: /bookings
+  FAIL  the reschedule page opens too — expected 200, got 308
+  FAIL  the host sees it in meetings — expected 200, got 307
+  FAIL  the booking is on the host's list — body: {"statusCode":401,"message":"Unauthorized","error":"UnauthorizedException","path":"/api/bookings","timestamp":"2026-07-27T20:35:47.763Z"}
+
+-- 9. the inbox --
+  FAIL  a stranger requests a time — expected 201, got 404
+  FAIL  the inbox page opens — expected 200, got 307
+  FAIL  accepting it works — expected 200, got 404
+  FAIL  and it landed on the calendar — body: {"statusCode":401,"message":"Unauthorized","error":"UnauthorizedException","path":"/api/schedules","timestamp":"2026-07-27T20:35:50.229Z"}
+
+-- 10. the gated surfaces --
+  FAIL  teams opens and explains the gate — expected 200, got 307
+  FAIL  roles opens — expected 200, got 307
+  FAIL  creating a team on a trial is refused — expected 403, got 401
+  FAIL  with an actionable code — body: {"statusCode":401,"message":"Unauthorized","error":"UnauthorizedException","path":"/api/workspaces","timestamp":"2026-07-27T20:35:53.054Z"}
+C:\Users\tomiw\Documents\Laterr\laterr-api\node_modules\.pnpm\@neondatabase+serverless@1.1.0\node_modules\@neondatabase\serverless\index.js:1300
+json(),$=new de(M.message);for(let ge of Bu)$[ge]=M[ge]??void 0;throw $}else{let M=await we.text();throw new de(
+         ^
+
+NeonDbError: relation "subscriptions" does not exist
+    at mr.execute (C:\Users\tomiw\Documents\Laterr\laterr-api\node_modules\.pnpm\@neondatabase+serverless@1.1.0\node_modules\@neondatabase\serverless\index.js:1300:10)
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async run (file:///C:/Users/tomiw/AppData/Local/Temp/claude/C--Users-tomiw-Documents-Laterr/242f6b4b-5a67-43de-8ea5-8ec9613a24de/scratchpad/p7sql.mjs:37:14)
+    at async file:///C:/Users/tomiw/AppData/Local/Temp/claude/C--Users-tomiw-Documents-Laterr/242f6b4b-5a67-43de-8ea5-8ec9613a24de/scratchpad/p7sql.mjs:50:39 {
+  severity: 'ERROR',
+  code: '42P01',
+  detail: undefined,
+  hint: undefined,
+  position: '8',
+  internalPosition: undefined,
+  internalQuery: undefined,
+  where: undefined,
+  schema: undefined,
+  table: undefined,
+  column: undefined,
+  dataType: undefined,
+  constraint: undefined,
+  file: 'parse_relation.c',
+  line: '1466',
+  routine: 'parserOpenTable',
+  sourceError: undefined
+}
+
+Node.js v22.18.0
+  FAIL  after upgrading it works — expected 201, got 401
+  FAIL  the team page opens — expected 200, got 308
+
+-- 11. profile and uploads --
+  FAIL  the profile page opens — expected 200, got 307
+  FAIL  upload capabilities answer — expected 200, got 401
+  FAIL  chat capabilities answer — expected 200, got 401
+  FAIL  the AI page opens — expected 200, got 307
+
+-- 12. admin and owner refuse an ordinary user --
+  FAIL  admin page renders its refusal — expected 200, got 307
+  FAIL  owner page renders its refusal — expected 200, got 307
+  FAIL  admin API refuses — expected 403, got 401
+  FAIL  owner API refuses — expected 403, got 401
+
+-- 13. not-found and error boundaries --
+  PASS  an unknown path 404s (404)
+  PASS  with the custom not-found page
+  PASS  which offers a way back
+  PASS  an unknown path under a protected prefix redirects when signed out (307)
+  FAIL  and 404s once signed in — expected 404, got 307
+
+-- 14. signing out --
+  PASS  logout succeeds (204)
+  PASS  the session is gone (401)
+  PASS  and protected pages bounce again (307)
+
+-- 15. every route answers --
+  PASS  no 5xx on any route signed out
+
+-- logs clean --
+  PASS  no unhandled server errors
+  PASS  no runtime errors in the web log
+
+==================================
+  passed: 36   failed: 45
