@@ -1,4 +1,9 @@
-import { buildIcs, googleCalendarUrl, outlookCalendarUrl } from './ics';
+import {
+  buildIcs,
+  googleCalendarUrl,
+  icsSequence,
+  outlookCalendarUrl,
+} from './ics';
 
 const BASE = {
   uid: 'booking-123',
@@ -63,7 +68,111 @@ describe('buildIcs', () => {
     expect(ics).toContain('LOCATION:Zoom');
     expect(ics).toContain('URL:https://laterr.app/bookings/abc');
     expect(ics).toContain('ORGANIZER:mailto:host@example.test');
-    expect(ics).toContain('ATTENDEE;RSVP=TRUE:mailto:guest@example.test');
+    expect(ics).toContain(
+      'ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:guest@example.test',
+    );
+  });
+
+  describe('invitations (METHOD:REQUEST)', () => {
+    it('defaults to PUBLISH so a plain download is not an invitation', () => {
+      const ics = buildIcs(BASE);
+
+      expect(ics).toContain('METHOD:PUBLISH');
+      expect(ics).toContain('STATUS:CONFIRMED');
+    });
+
+    it('emits a REQUEST that clients render as an invitation', () => {
+      const ics = buildIcs({
+        ...BASE,
+        method: 'REQUEST',
+        organizerEmail: 'host@example.test',
+        organizerName: 'Ada Lovelace',
+        attendeeEmail: 'guest@example.test',
+        attendeeName: 'Grace Hopper',
+      });
+
+      expect(ics).toContain('METHOD:REQUEST');
+      expect(ics).toContain(
+        'ORGANIZER;CN="Ada Lovelace":mailto:host@example.test',
+      );
+      expect(ics).toContain('RSVP=TRUE');
+      expect(ics).toContain('CN="Grace Hopper"');
+      expect(ics).toContain('STATUS:CONFIRMED');
+    });
+
+    it('withdraws an event with CANCEL and does not ask for an RSVP', () => {
+      const ics = buildIcs({
+        ...BASE,
+        method: 'CANCEL',
+        attendeeEmail: 'guest@example.test',
+      });
+
+      expect(ics).toContain('METHOD:CANCEL');
+      expect(ics).toContain('STATUS:CANCELLED');
+      // Prompting someone to accept an event being withdrawn is incoherent,
+      // and some clients do exactly that if RSVP survives on a CANCEL.
+      expect(ics).not.toContain('RSVP=TRUE');
+    });
+
+    it('keeps the UID stable so an update replaces rather than duplicates', () => {
+      const first = buildIcs({ ...BASE, method: 'REQUEST', sequence: 0 });
+      const updated = buildIcs({
+        ...BASE,
+        method: 'REQUEST',
+        sequence: 4,
+        startsAt: '2026-09-02T09:00:00.000Z',
+        endsAt: '2026-09-02T09:30:00.000Z',
+      });
+
+      expect(first).toContain('UID:booking-123@laterr');
+      expect(updated).toContain('UID:booking-123@laterr');
+      expect(first).toContain('SEQUENCE:0');
+      expect(updated).toContain('SEQUENCE:4');
+    });
+
+    it('strips characters that would break out of a CN parameter', () => {
+      const ics = buildIcs({
+        ...BASE,
+        method: 'REQUEST',
+        attendeeEmail: 'guest@example.test',
+        attendeeName: 'Bad";ATTENDEE:mailto:evil@example.test',
+      });
+
+      const attendeeLines = ics
+        .split('\r\n')
+        .filter((line) => line.startsWith('ATTENDEE'));
+
+      // One ATTENDEE line, not two: the injected property must not survive.
+      expect(attendeeLines).toHaveLength(1);
+      expect(ics).not.toContain('evil@example.test\r\n');
+      expect(attendeeLines[0]).toContain('mailto:guest@example.test');
+    });
+  });
+
+  describe('icsSequence', () => {
+    it('starts at zero and grows with each update', () => {
+      const created = new Date('2026-09-01T09:00:00.000Z');
+
+      expect(icsSequence(created, created)).toBe(0);
+      expect(icsSequence(created, new Date('2026-09-01T09:00:30.000Z'))).toBe(
+        30,
+      );
+      // Strictly greater on a later write, which is all SEQUENCE has to be.
+      expect(
+        icsSequence(created, new Date('2026-09-02T09:00:00.000Z')),
+      ).toBeGreaterThan(30);
+    });
+
+    it('never returns a negative sequence', () => {
+      // Defensive: clock skew between writes must not produce a value that
+      // makes a client discard the update.
+      expect(
+        icsSequence(
+          new Date('2026-09-01T09:00:10.000Z'),
+          new Date('2026-09-01T09:00:00.000Z'),
+        ),
+      ).toBe(0);
+    });
   });
 
   describe('text escaping (RFC 5545 §3.3.11)', () => {

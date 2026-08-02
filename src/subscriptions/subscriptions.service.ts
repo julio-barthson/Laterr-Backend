@@ -1,6 +1,6 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
 
-import { PlanTier } from '../generated/prisma/enums';
+import { PlanTier, ScheduleStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 
 /**
@@ -39,12 +39,15 @@ export class SubscriptionsService {
   /**
    * Current schedule usage against the plan's allowance.
    *
-   * The count deliberately includes cancelled and completed schedules, matching
-   * the original — it counted every row for the user with no status filter. A
-   * trial user who cancels their one schedule therefore still cannot create
-   * another. That reads like an oversight rather than a decision, but it is the
-   * shipped behaviour, and changing it is a product call rather than a port
-   * correctness fix. See docs/authorization-matrix.md § Decisions.
+   * Cancelled schedules do not count. The original filtered on nothing at all,
+   * which meant a trial user who cancelled their single schedule could never
+   * create another one — permanently stuck behind an "Upgrade to create more"
+   * message, with no way back even after removing what they had. That is a
+   * dead end, not a limit, so it is fixed here rather than preserved.
+   *
+   * Completed schedules *do* still count: the PRD grants one free schedule
+   * total, not one at a time, and someone who ran their trial meeting has had
+   * the thing the trial offers.
    */
   async scheduleQuota(actorId: string): Promise<ScheduleQuota> {
     const [subscription, used] = await Promise.all([
@@ -52,7 +55,9 @@ export class SubscriptionsService {
         where: { userId: actorId },
         select: { plan: true },
       }),
-      this.prisma.schedule.count({ where: { userId: actorId } }),
+      this.prisma.schedule.count({
+        where: { userId: actorId, status: { not: ScheduleStatus.cancelled } },
+      }),
     ]);
 
     // A missing subscription row is treated as trial, as the original did.

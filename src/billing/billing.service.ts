@@ -1,0 +1,302 @@
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+
+import type { EnvironmentVariables } from '../config/env.validation';
+import {
+  BillingProvider,
+  PlanTier,
+  SubStatus,
+} from '../generated/prisma/enums';
+import { PrismaService } from '../prisma/prisma.service';
+import type { BillingEvent, BillingProviderAdapter } from './billing-provider';
+import { PaystackProvider } from './paystack.provider';
+import {
+  PLANS,
+  priceEnvKey,
+  priceMinor,
+  seatsFor,
+  type BillingInterval,
+  type PurchasableTier,
+} from './plans';
+import { StripeProvider } from './stripe.provider';
+
+@Injectable()
+export class BillingService {
+  private readonly logger = new Logger(BillingService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: ConfigService<EnvironmentVariables, true>,
+    private readonly stripe: StripeProvider,
+    private readonly paystack: PaystackProvider,
+  ) {}
+
+  adapter(provider: BillingProvider): BillingProviderAdapter {
+    return provider === BillingProvider.stripe ? this.stripe : this.paystack;
+  }
+
+  /** Which processors this deployment can actually take money through. */
+  capabilities() {
+    return {
+      stripe: this.stripe.configured,
+      paystack: this.paystack.configured,
+    };
+  }
+
+  /** The catalogue, for the pricing page. */
+  catalogue() {
+    return {
+      plans: Object.values(PLANS),
+      providers: this.capabilities(),
+    };
+  }
+
+  /**
+   * Start a checkout and hand back the URL to send the customer to.
+   *
+   * The plan is resolved to a processor-side price here rather than accepted
+   * from the client: a caller who could name their own price id could pay for
+   * the cheapest plan and be granted the dearest.
+   */
+  async createCheckout(input: {
+    userId: string;
+    email: string;
+    provider: BillingProvider;
+    tier: PurchasableTier;
+    interval: BillingInterval;
+  }): Promise<{ url: string }> {
+    const adapter = this.adapter(input.provider);
+
+    if (!adapter.configured) {
+      throw new ServiceUnavailableException(
+        `${input.provider} is not configured on this deployment.`,
+      );
+    }
+
+    const key = priceEnvKey(input.provider, input.tier, input.interval);
+    const priceId = process.env[key];
+
+    if (!priceId) {
+      // A missing price is a deployment error, not a user error — say which
+      // variable, because the alternative is a silent 500 at the till.
+      this.logger.error(`Missing price identifier: ${key}`);
+
+      throw new ServiceUnavailableException(
+        'That plan is not available for purchase yet.',
+      );
+    }
+
+    const frontend = this.config.get('FRONTEND_URL', { infer: true });
+
+    return adapter.createCheckout({
+      userId: input.userId,
+      email: input.email,
+      priceId,
+      amountMinor: priceMinor(input.tier, input.interval),
+      successUrl: `${frontend}/settings?billing=success`,
+      cancelUrl: `${frontend}/pricing?billing=cancelled`,
+      metadata: {
+        userId: input.userId,
+        plan: input.tier,
+        interval: input.interval,
+      },
+    });
+  }
+
+  /**
+   * Handle one verified delivery, exactly once.
+   *
+   * The signature check happens in the controller; by here the delivery is
+   * known genuine. What remains is that both processors retry, so the same
+   * event arrives repeatedly — the unique insert below is what makes a repeat
+   * a no-op rather than a second month of access.
+   */
+  async handleEvent(
+    provider: BillingProvider,
+    event: BillingEvent,
+  ): Promise<{ handled: boolean }> {
+    if (!event.externalId) {
+      throw new BadRequestException('Webhook payload carried no event id');
+    }
+
+    try {
+      await this.prisma.webhookEvent.create({
+        data: {
+          provider,
+          externalId: event.externalId,
+          eventType: event.rawType,
+        },
+      });
+    } catch (error) {
+      // P2002 is the unique violation: we have seen this delivery already.
+      if (this.isUniqueViolation(error)) {
+        this.logger.log(`Ignored a replayed ${provider} webhook`);
+        return { handled: false };
+      }
+
+      throw error;
+    }
+
+    try {
+      await this.apply(provider, event);
+
+      await this.markProcessed(provider, event.externalId, null);
+
+      return { handled: true };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+
+      // Recorded rather than swallowed: the row is the only trace of a delivery
+      // we accepted and then failed to act on, and it is what a replay works
+      // from once the cause is fixed.
+      await this.markProcessed(provider, event.externalId, message);
+
+      throw error;
+    }
+  }
+
+  private async apply(
+    provider: BillingProvider,
+    event: BillingEvent,
+  ): Promise<void> {
+    if (event.kind === 'ignored') return;
+
+    if (!event.userId) {
+      this.logger.warn(
+        `${provider} ${event.rawType} carried no userId in metadata; skipping`,
+      );
+      return;
+    }
+
+    // The user may have been deleted between paying and the hook arriving.
+    const user = await this.prisma.user.findUnique({
+      where: { id: event.userId },
+      select: { id: true },
+    });
+
+    if (!user) {
+      this.logger.warn(`${provider} event for unknown user ${event.userId}`);
+      return;
+    }
+
+    switch (event.kind) {
+      case 'subscription_active':
+        await this.activate(provider, event);
+        break;
+
+      case 'subscription_cancelled':
+        await this.cancel(event);
+        break;
+
+      case 'payment_failed':
+        await this.markPastDue(event.userId);
+        break;
+    }
+  }
+
+  private async activate(
+    provider: BillingProvider,
+    event: BillingEvent,
+  ): Promise<void> {
+    const plan = event.plan ?? PlanTier.individual;
+
+    const data = {
+      plan,
+      status: SubStatus.active,
+      seats: seatsFor(plan),
+      provider,
+      providerCustomerId: event.customerId ?? null,
+      providerSubscriptionId: event.subscriptionId ?? null,
+      renewsAt: event.renewsAt ?? null,
+      // Reactivating after a cancellation must clear the flag, or the next
+      // period-end sweep would drop a paying customer back to trial.
+      cancelAtPeriodEnd: false,
+    };
+
+    await this.prisma.subscription.upsert({
+      where: { userId: event.userId! },
+      create: { userId: event.userId!, ...data },
+      update: data,
+    });
+  }
+
+  /**
+   * A cancellation records the end date and changes nothing else.
+   *
+   * Notably it does *not* set `status: canceled`. Entitlement is gated on the
+   * status — PlanAccessService only counts `active` and `trialing` — so writing
+   * it here would revoke Teams and Roles the instant someone cancelled, taking
+   * away time they had already paid for. That is the exact thing
+   * `cancelAtPeriodEnd` exists to prevent.
+   *
+   * This mirrors how Stripe itself models it: a cancelled subscription stays
+   * `active` with `cancel_at_period_end` set until it genuinely lapses.
+   * SubscriptionSweeperService is what flips both at `renewsAt`.
+   */
+  private async cancel(event: BillingEvent): Promise<void> {
+    await this.prisma.subscription.updateMany({
+      where: { userId: event.userId! },
+      data: {
+        cancelAtPeriodEnd: true,
+        ...(event.renewsAt ? { renewsAt: event.renewsAt } : {}),
+      },
+    });
+  }
+
+  private async markPastDue(userId: string): Promise<void> {
+    // Not a downgrade: processors retry a failed charge for days, and pulling
+    // access on the first failure would punish an expired card.
+    await this.prisma.subscription.updateMany({
+      where: { userId },
+      data: { status: SubStatus.past_due },
+    });
+  }
+
+  /** Stop a subscription renewing, at the customer's request. */
+  async cancelOwn(userId: string): Promise<{ ok: true }> {
+    const subscription = await this.prisma.subscription.findUnique({
+      where: { userId },
+      select: { provider: true, providerSubscriptionId: true },
+    });
+
+    if (!subscription?.provider || !subscription.providerSubscriptionId) {
+      throw new BadRequestException(
+        'There is no active subscription to cancel',
+      );
+    }
+
+    await this.adapter(subscription.provider).cancelAtPeriodEnd(
+      subscription.providerSubscriptionId,
+    );
+
+    // Not written here — the processor's webhook is the single source of truth
+    // for subscription state, and it will arrive momentarily. Writing both
+    // would race, and the local write would sometimes win with stale data.
+    return { ok: true };
+  }
+
+  private async markProcessed(
+    provider: BillingProvider,
+    externalId: string,
+    error: string | null,
+  ): Promise<void> {
+    await this.prisma.webhookEvent.updateMany({
+      where: { provider, externalId },
+      data: { processedAt: new Date(), error: error?.slice(0, 500) ?? null },
+    });
+  }
+
+  private isUniqueViolation(error: unknown): boolean {
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: string }).code === 'P2002'
+    );
+  }
+}

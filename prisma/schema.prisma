@@ -96,6 +96,17 @@ enum ScheduleStatus {
   @@map("schedule_status")
 }
 
+/// Which AI surface a spend row came from. Kept coarse: the point is to see
+/// where the money goes, not to reconstruct the request.
+enum AiUsageKind {
+  chat
+  parse_schedule
+  draft_followup
+  followup_reply
+
+  @@map("ai_usage_kind")
+}
+
 enum RoleRequestStatus {
   pending
   approved
@@ -127,6 +138,26 @@ enum WorkspaceInviteStatus {
   expired
 
   @@map("workspace_invite_status")
+}
+
+/// Calendar providers Laterr can read busy time from. Only `google` is
+/// implemented; the others are listed so adding them is a provider class rather
+/// than a migration.
+/// Payment processors. Stripe covers cards globally; Paystack covers cards,
+/// bank transfer and mobile money across Africa, where Stripe has poor reach.
+enum BillingProvider {
+  stripe
+  paystack
+
+  @@map("billing_provider")
+}
+
+enum CalendarProvider {
+  google
+  microsoft
+  caldav
+
+  @@map("calendar_provider")
 }
 
 enum EventLocationType {
@@ -181,6 +212,16 @@ model User {
   passwordHash    String?   @map("password_hash")
   googleId        String?   @unique @map("google_id")
   emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(6)
+  /// Access tokens issued before this instant are rejected by JwtStrategy.
+  ///
+  /// Revoking refresh tokens alone cannot end a session immediately: the access
+  /// token is a stateless JWT and stays valid until its own `exp`. This column
+  /// is the shared state that makes "signed out everywhere, now" true, and it
+  /// is why JwtStrategy reads the database on every authenticated request.
+  ///
+  /// Null means no forced cut-off — the common case, so existing sessions are
+  /// unaffected by the column being added.
+  sessionsValidFrom DateTime? @map("sessions_valid_from") @db.Timestamptz(6)
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -188,6 +229,8 @@ model User {
   subscription         Subscription?
   roles                UserRole[]
   refreshTokens        RefreshToken[]
+  passwordResetTokens  PasswordResetToken[]
+  emailVerificationTokens EmailVerificationToken[]
   schedules            Schedule[]
   followups            Followup[]
   eventTypes           EventType[]
@@ -195,6 +238,7 @@ model User {
   availabilitySchedules AvailabilitySchedule[]
   availabilityRules    AvailabilityRule[]
   dateOverrides        DateOverride[]
+  calendarConnections  CalendarConnection[]
   bookings             Booking[]
   bookingRequests      BookingRequest[]
   ownedWorkspaces      Workspace[]
@@ -202,8 +246,43 @@ model User {
   sentInvites          WorkspaceInvite[]
   roleRequests         RoleRequest[]      @relation("RoleRequestSubject")
   roleRequestDecisions RoleRequest[]      @relation("RoleRequestDecider")
+  aiUsage              AiUsage[]
 
   @@map("users")
+}
+
+/// Append-only record of what one AI call cost. Written after every model call.
+///
+/// Cost is stored as an integer at the rate that applied when the call ran, so a
+/// later price change cannot silently rewrite history — and integers mean the
+/// daily sum the quota gate reads never drifts the way repeated float addition
+/// would. Token counts are kept alongside it so the table can be re-priced if
+/// that is ever needed.
+///
+/// Cache writes are split by TTL because the two bill differently (1.25x base
+/// input for the 5-minute entry, 2x for the 1-hour one); collapsing them would
+/// misprice every chat turn, since `streamChat` uses both.
+model AiUsage {
+  id                String      @id @default(uuid()) @db.Uuid
+  userId            String      @map("user_id") @db.Uuid
+  kind              AiUsageKind
+  model             String
+  inputTokens       Int         @default(0) @map("input_tokens")
+  outputTokens      Int         @default(0) @map("output_tokens")
+  cacheWrite5mTokens Int        @default(0) @map("cache_write_5m_tokens")
+  cacheWrite1hTokens Int        @default(0) @map("cache_write_1h_tokens")
+  cacheReadTokens   Int         @default(0) @map("cache_read_tokens")
+  /// Billed per search ($10 per 1,000). Web fetch is free and is not counted.
+  webSearchRequests Int         @default(0) @map("web_search_requests")
+  /// Micro-USD: 1_000_000 = $1.
+  costMicros        Int         @default(0) @map("cost_micros")
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Covers the only read there is: today's spend for one user.
+  @@index([userId, createdAt(sort: Desc)], map: "ai_usage_user_created_idx")
+  @@map("ai_usage")
 }
 
 /// Rotating refresh tokens. Only the hash is stored, so a database read cannot
@@ -226,6 +305,49 @@ model RefreshToken {
   @@index([userId])
   @@index([expiresAt])
   @@map("refresh_tokens")
+}
+
+/// Single-use password reset tokens. Only the SHA-256 hash is stored, exactly
+/// like RefreshToken: a database read must not yield a token that can take over
+/// an account.
+///
+/// `usedAt` rather than a delete-on-use, so a replayed link can be told apart
+/// from one that never existed — worth logging, even though both answer the
+/// user identically.
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(6)
+  ipAddress String?   @map("ip_address")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
+}
+
+/// Email verification tokens. `email` is recorded alongside the user because
+/// the address being confirmed is not necessarily the one on the account by the
+/// time the link is clicked — if the user changes their email mid-flight, the
+/// stale token must not verify the new address.
+model EmailVerificationToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  email     String
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("email_verification_tokens")
 }
 
 model Profile {
@@ -263,8 +385,19 @@ model Subscription {
   plan             PlanTier  @default(trial)
   status           SubStatus @default(trialing)
   seats            Int       @default(1)
-  stripeCustomerId String?   @map("stripe_customer_id")
-  stripeSubId      String?   @map("stripe_sub_id")
+
+  /// Which processor holds the live subscription. Null while on trial.
+  provider BillingProvider? @map("provider")
+  /// Processor-side ids. Named generically because a user may be on either
+  /// processor — the columns were `stripe_*` before Paystack existed and were
+  /// renamed rather than duplicated.
+  providerCustomerId     String? @map("provider_customer_id")
+  providerSubscriptionId String? @map("provider_subscription_id")
+
+  /// Set when the user cancels: they keep access until renewsAt, then drop to
+  /// trial. Cancelling must not revoke time already paid for.
+  cancelAtPeriodEnd Boolean @default(false) @map("cancel_at_period_end")
+
   renewsAt         DateTime? @map("renews_at") @db.Timestamptz(6)
   createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -299,6 +432,9 @@ model Schedule {
   /// referenced it was a tautology and was later removed. UI hint only.
   confidential Boolean         @default(false)
   notes       String?
+  /// Claim marker for the post-event check-in sweep. Set the moment a follow-up
+  /// is claimed, so two instances sweeping at once cannot both draft one.
+  followupSentAt DateTime?     @map("followup_sent_at") @db.Timestamptz(6)
   createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -306,6 +442,8 @@ model Schedule {
   followups Followup[]
 
   @@index([userId, startsAt(sort: Desc)], map: "schedules_user_starts_idx")
+  /// Drives the sweep's candidate query: unclaimed rows, newest ending first.
+  @@index([followupSentAt, endsAt], map: "schedules_followup_sweep_idx")
   @@map("schedules")
 }
 
@@ -381,6 +519,53 @@ model EventQuestion {
   @@map("event_questions")
 }
 
+/// An external calendar Laterr reads busy time from.
+///
+/// Read-only by design: Laterr never writes events here. The point is that a
+/// host's real commitments remove slots from their booking page, which nothing
+/// in the availability rules could otherwise know about.
+model CalendarConnection {
+  id       String           @id @default(uuid()) @db.Uuid
+  userId   String           @map("user_id") @db.Uuid
+  provider CalendarProvider
+
+  /// The external account being read. Display only — never an identity here.
+  accountEmail String @map("account_email")
+
+  /// AES-256-GCM ciphertext, never the raw token. A refresh token is a
+  /// long-lived credential to someone's calendar; a database leak must not
+  /// hand it over. See calendar/token-crypto.ts.
+  accessToken  String  @map("access_token")
+  refreshToken String? @map("refresh_token")
+
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+
+  /// Calendar ids to read. Null or empty means the account's primary calendar.
+  calendarIds Json? @map("calendar_ids")
+
+  /// Scopes Google actually granted. Connections made before Meet links
+  /// existed hold only calendar.readonly, so writing to them would 403 — this
+  /// is how that is detected and turned into "reconnect" rather than a failure.
+  scopes Json? @map("scopes")
+
+  lastSyncedAt DateTime? @map("last_synced_at") @db.Timestamptz(6)
+
+  /// Last failure, surfaced to the host in settings. Null when healthy. Busy
+  /// lookups fail open, so this is the only signal that a revoked connection is
+  /// silently no longer protecting them.
+  syncError String? @map("sync_error")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// Reconnecting the same account updates the row rather than duplicating it.
+  @@unique([userId, provider, accountEmail])
+  @@index([userId])
+  @@map("calendar_connections")
+}
+
 model AvailabilitySchedule {
   id        String   @id @default(uuid()) @db.Uuid
   ownerId   String   @map("owner_id") @db.Uuid
@@ -443,6 +628,12 @@ model Booking {
   locationType    EventLocationType @map("location_type")
   locationDetails String?           @map("location_details")
   meetingUrl      String?           @map("meeting_url")
+  /// Google Calendar event id, when Laterr created one to mint a Meet link.
+  /// Null for manual links and for hosts with no connected calendar.
+  externalEventId String?           @map("external_event_id")
+  /// Which connection holds that event, so a host with two calendars still
+  /// updates the right one on reschedule and cancel.
+  externalConnectionId String?      @map("external_connection_id") @db.Uuid
   notes           String?
   /// The invitee's only credential for cancel/reschedule. Look bookings up by
   /// this alone — pairing it with a caller-supplied id defeats the point.
@@ -581,6 +772,29 @@ model RoleRequest {
 
 /// Single row, id = 1. Readable while logged out so maintenance mode and the
 /// broadcast banner work on public pages.
+/// Every webhook a processor has delivered, by its own event id.
+///
+/// Processors retry aggressively and both explicitly warn that delivery is
+/// at-least-once, so without this a retried `charge.success` would extend a
+/// subscription twice. The unique constraint is the whole mechanism: the insert
+/// fails on a replay, and the handler stops.
+model WebhookEvent {
+  id         String          @id @default(uuid()) @db.Uuid
+  provider   BillingProvider
+  /// The processor's own event id.
+  externalId String          @map("external_id")
+  eventType  String          @map("event_type")
+  /// Null until handled, so a crash mid-processing can be spotted.
+  processedAt DateTime?      @map("processed_at") @db.Timestamptz(6)
+  /// Recorded when handling threw, for replay after a fix.
+  error      String?
+  receivedAt DateTime        @default(now()) @map("received_at") @db.Timestamptz(6)
+
+  @@unique([provider, externalId])
+  @@index([receivedAt])
+  @@map("webhook_events")
+}
+
 model PlatformSettings {
   id                 Int      @id @default(1)
   maintenanceMode    Boolean  @default(false) @map("maintenance_mode")

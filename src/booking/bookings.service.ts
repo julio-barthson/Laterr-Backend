@@ -7,6 +7,7 @@ import {
 import { mutateOwned, requireFound } from '../common/ownership';
 import { BookingStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
+import { BookingMailService } from './booking-mail.service';
 import type { ListBookingsQueryDto } from './dto/host-bookings.dto';
 
 /** Tabs on the /meetings page. */
@@ -14,7 +15,10 @@ export type BookingTab = 'upcoming' | 'past' | 'cancelled' | 'all';
 
 @Injectable()
 export class BookingsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly bookingMail: BookingMailService,
+  ) {}
 
   /** Every method scopes on hostId — the host is the only authenticated party. */
   async list(actorId: string, query: ListBookingsQueryDto) {
@@ -95,6 +99,13 @@ export class BookingsService {
       'Booking',
     );
 
+    // Only cancellation is worth an email. The other statuses — completed,
+    // no_show — are the host's own bookkeeping, and mailing the invitee that
+    // they were marked a no-show would pick a fight rather than inform anyone.
+    if (status === BookingStatus.cancelled) {
+      await this.bookingMail.sendBookingCancelled(id, 'host');
+    }
+
     return this.findOne(actorId, id);
   }
 
@@ -173,7 +184,7 @@ export class BookingsService {
   ) {
     const status = action === 'accept' ? 'accepted' : 'declined';
 
-    return this.prisma.$transaction(async (tx) => {
+    const request = await this.prisma.$transaction(async (tx) => {
       const { count } = await tx.bookingRequest.updateMany({
         // Only pending requests can be answered, so a double-submit cannot flip
         // an already-declined request to accepted — and, since the schedule is
@@ -214,6 +225,15 @@ export class BookingsService {
 
       return request;
     });
+
+    // After the commit. The `status: 'pending'` guard above means a
+    // double-submit updates nothing and throws, so this cannot mail twice.
+    await this.bookingMail.sendBookingRequestDecided(
+      request.id,
+      action === 'accept',
+    );
+
+    return request;
   }
 
   listRequests(actorId: string) {
@@ -269,6 +289,8 @@ export class BookingsService {
       },
       select: { id: true, createdAt: true },
     });
+
+    await this.bookingMail.sendBookingRequestReceived(created.id);
 
     return created;
   }

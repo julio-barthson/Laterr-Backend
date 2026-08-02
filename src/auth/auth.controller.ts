@@ -5,6 +5,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Param,
   Post,
   Req,
   Res,
@@ -22,10 +23,17 @@ import {
   REFRESH_TOKEN_COOKIE,
   type AuthenticatedUser,
 } from './auth.types';
+import { CredentialsService } from './credentials.service';
 import { CurrentUser } from './decorators/current-user.decorator';
 import { GoogleOAuthGuard } from './guards/google-oauth.guard';
 import { Public } from './decorators/public.decorator';
 import { LoginDto } from './dto/login.dto';
+import {
+  ChangePasswordDto,
+  ForgotPasswordDto,
+  ResetPasswordDto,
+  VerifyEmailDto,
+} from './dto/password.dto';
 import { RegisterDto } from './dto/register.dto';
 import type { GoogleIdentity } from './strategies/google.strategy';
 import { TokenService, type IssuedTokens } from './token.service';
@@ -35,6 +43,7 @@ export class AuthController {
   constructor(
     private readonly auth: AuthService,
     private readonly tokens: TokenService,
+    private readonly credentials: CredentialsService,
     private readonly config: ConfigService<EnvironmentVariables, true>,
   ) {}
 
@@ -121,6 +130,12 @@ export class AuthController {
 
     this.setAuthCookies(response, issued);
 
+    // Verification is advisory, not a gate: the account is fully usable
+    // immediately and the app shows a banner until this link is followed. The
+    // send is detached inside the service, so a slow Mailjet cannot stall
+    // signup.
+    await this.credentials.sendVerificationEmail(user.id);
+
     return { user };
   }
 
@@ -192,9 +207,125 @@ export class AuthController {
    * revocations that happened mid-session. */
   @Get('me')
   async me(@CurrentUser() user: AuthenticatedUser) {
-    const roles = await this.auth.currentRoles(user.id);
+    const state = await this.auth.currentState(user.id);
 
-    return { user: { ...user, roles } };
+    return { user: { ...user, ...state } };
+  }
+
+  // --- Password reset ------------------------------------------------------
+
+  /**
+   * Start a reset. Always 204, whether or not the address has an account —
+   * anything else makes this an email enumeration oracle.
+   *
+   * The throttle is the tightest in the app. This route both sends mail to an
+   * address the caller chose and is unauthenticated, so an open one is a
+   * ready-made way to have Laterr's domain deliver mass unsolicited email and
+   * burn its sending reputation.
+   */
+  @Public()
+  @Post('forgot-password')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Throttle({ default: { limit: 3, ttl: 900_000 } })
+  async forgotPassword(
+    @Body() dto: ForgotPasswordDto,
+    @Req() request: Request,
+  ): Promise<void> {
+    await this.credentials.requestPasswordReset(dto.email, request.ip);
+  }
+
+  /**
+   * Whether a reset link is still usable, so the page can say "this link has
+   * expired" instead of collecting a new password and rejecting it afterwards.
+   *
+   * Throttled because it is an oracle for token validity, and a loose limit
+   * would make brute-forcing the token space marginally less absurd.
+   */
+  @Public()
+  @Get('reset-password/:token')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  async inspectResetToken(@Param('token') token: string) {
+    return this.credentials.inspectResetToken(token);
+  }
+
+  /**
+   * Complete a reset and sign the user in.
+   *
+   * Auto-login is safe here for the same reason the reset itself is: holding
+   * the token proves control of the inbox, which is a stronger claim than the
+   * password it just replaced.
+   */
+  @Public()
+  @Post('reset-password')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 900_000 } })
+  async resetPassword(
+    @Body() dto: ResetPasswordDto,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const user = await this.credentials.resetPassword(dto.token, dto.password);
+
+    // Issued *after* resetPassword revoked every existing session, so this new
+    // one survives and all the pre-reset ones do not.
+    const issued = await this.tokens.issue(user, this.contextOf(request));
+
+    this.setAuthCookies(response, issued);
+
+    return { user };
+  }
+
+  /**
+   * Change the password of a signed-in user.
+   *
+   * Revokes every session, including this one, then issues a fresh pair — so
+   * the caller stays signed in on this device and is signed out everywhere
+   * else, which is what a password change is supposed to mean.
+   */
+  @Post('change-password')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 900_000 } })
+  async changePassword(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ChangePasswordDto,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    await this.credentials.changePassword(
+      user.id,
+      dto.currentPassword,
+      dto.newPassword,
+    );
+
+    const roles = await this.auth.currentRoles(user.id);
+    const issued = await this.tokens.issue(
+      { id: user.id, email: user.email, roles },
+      this.contextOf(request),
+    );
+
+    this.setAuthCookies(response, issued);
+
+    return { ok: true };
+  }
+
+  // --- Email verification --------------------------------------------------
+
+  @Public()
+  @Post('verify-email')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  async verifyEmail(@Body() dto: VerifyEmailDto) {
+    return this.credentials.verifyEmail(dto.token);
+  }
+
+  /** Re-send verification to the signed-in user's own address only. */
+  @Post('resend-verification')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Throttle({ default: { limit: 3, ttl: 900_000 } })
+  async resendVerification(
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<void> {
+    await this.credentials.sendVerificationEmail(user.id);
   }
 
   // --- Google OAuth --------------------------------------------------------

@@ -10,6 +10,14 @@ import { z } from 'zod';
 
 import { AiToolsService } from './ai-tools.service';
 import {
+  addUsage,
+  AiUsageService,
+  emptyTotals,
+  type TokenUsage,
+  type UsageTotals,
+} from './ai-usage.service';
+import { AiUsageKind } from '../generated/prisma/enums';
+import {
   CHAT_SYSTEM,
   FOLLOWUP_REPLY_SYSTEM,
   FOLLOWUP_SYSTEM,
@@ -25,6 +33,41 @@ import type { ChatMessageDto } from './dto/ai.dto';
 const MAX_ITERATIONS = 50;
 
 const MAX_TOKENS = 8192;
+
+/**
+ * Cache breakpoint on the stable half of the prompt.
+ *
+ * The prefix renders as tools → system → messages, so a breakpoint on the first
+ * system block covers the 30 tool schemas *and* the system prompt in one — the
+ * per-request timezone block that follows it stays outside, which is the whole
+ * reason the system prompt is split in two.
+ *
+ * A 1-hour TTL rather than the 5-minute default because this prefix is
+ * byte-identical for every user on the deployment: the tool definitions carry
+ * no actor id (`build(actorId)` closes over it in the `run` handlers, which are
+ * never serialised), so one user's cache write is read by the next user's turn.
+ * The 2x write premium pays for itself after two reads, and with the prefix
+ * shared org-wide that happens almost immediately.
+ */
+const STATIC_CACHE: Anthropic.Beta.BetaCacheControlEphemeral = {
+  type: 'ephemeral',
+  ttl: '1h',
+};
+
+/**
+ * Cache breakpoint on the conversation history.
+ *
+ * Covers tools + system + every turn so far. This is the one that matters
+ * inside a single turn: the tool runner re-sends this whole prefix on every one
+ * of its iterations, so without it a 20-iteration turn pays full input price
+ * for the transcript twenty times over.
+ *
+ * Default 5-minute TTL — unlike the block above, this prefix is specific to one
+ * conversation, and the reads that matter come seconds apart.
+ */
+const HISTORY_CACHE: Anthropic.Beta.BetaCacheControlEphemeral = {
+  type: 'ephemeral',
+};
 
 /**
  * Shape `parse_schedule` returns. Constrained by the model rather than parsed
@@ -69,6 +112,7 @@ export class AiService {
   constructor(
     private readonly config: ConfigService,
     private readonly tools: AiToolsService,
+    private readonly usage: AiUsageService,
   ) {
     const apiKey = this.config.get<string>('ANTHROPIC_API_KEY');
 
@@ -109,6 +153,11 @@ export class AiService {
     messages: ChatMessageDto[],
     timezone: string,
   ): AsyncGenerator<ChatEvent> {
+    // Accumulated across every iteration of the turn and written once at the
+    // end. Declared outside the try so the `finally` can still bill whatever ran
+    // before a failure or an abort.
+    const totals: UsageTotals = emptyTotals();
+
     // Everything, including building the runner, sits inside the try.
     //
     // This is an async generator, so its body does not run until the caller's
@@ -124,7 +173,10 @@ export class AiService {
         // rejected outright on Opus 5.
         thinking: { type: 'adaptive' },
         system: [
-          { type: 'text', text: CHAT_SYSTEM },
+          // The breakpoint sits on this block, not the one after it: it marks
+          // the *end* of the cached prefix, and everything stable — the tool
+          // schemas and this prompt — is at or before it.
+          { type: 'text', text: CHAT_SYSTEM, cache_control: STATIC_CACHE },
           // Appended separately so the long, stable prompt above stays a single
           // cacheable prefix while this line changes per request.
           {
@@ -132,9 +184,20 @@ export class AiService {
             text: `The user's timezone is ${timezone}. The current time is ${new Date().toISOString()}.`,
           },
         ],
-        messages: messages.map((message) => ({
+        messages: messages.map((message, index) => ({
           role: message.role,
-          content: message.content,
+          content:
+            // Block form only on the final turn, which is the one that carries
+            // the history breakpoint; the rest stay plain strings.
+            index === messages.length - 1
+              ? [
+                  {
+                    type: 'text' as const,
+                    text: message.content,
+                    cache_control: HISTORY_CACHE,
+                  },
+                ]
+              : message.content,
         })),
         tools: [
           ...this.tools.build(actorId),
@@ -172,6 +235,10 @@ export class AiService {
 
         const message = await stream.finalMessage();
 
+        // Every iteration is a separate billed request reporting only its own
+        // tokens, so the turn's cost is the sum over the loop.
+        addUsage(totals, message.usage);
+
         // The runner does not auto-resume a paused turn: it only continues after
         // a *client* tool returns a result, so a long server-tool turn would end
         // the loop silently and truncate the answer with no error at all. Push
@@ -197,6 +264,12 @@ export class AiService {
       );
 
       yield { type: 'error', message };
+    } finally {
+      // Runs on the happy path, on a failure, and on an abort — a generator
+      // whose consumer breaks out of its `for await` gets `return()`d, which
+      // unwinds through here. Tokens spent before the user navigated away were
+      // still spent, so they are still billed.
+      await this.usage.record(actorId, AiUsageKind.chat, this.model, totals);
     }
   }
 
@@ -228,7 +301,7 @@ export class AiService {
    * `betaZodOutputFormat` constrains the response to the schema, so there is no
    * JSON to parse and no "the model added a sentence" failure mode.
    */
-  async parseSchedule(text: string, nowIso: string) {
+  async parseSchedule(actorId: string, text: string, nowIso: string) {
     const client = this.require();
 
     const response = await client.beta.messages.parse({
@@ -244,6 +317,11 @@ export class AiService {
       output_format: betaZodOutputFormat(ParsedSchedule),
     });
 
+    // No cache breakpoint on this one or the two below: PARSE_SYSTEM is a few
+    // hundred tokens, well under the 512-token minimum cacheable prefix, so a
+    // breakpoint would buy the write premium and never produce a read.
+    await this.meter(actorId, AiUsageKind.parse_schedule, response.usage);
+
     const parsed = response.parsed_output;
 
     if (!parsed) {
@@ -256,12 +334,15 @@ export class AiService {
   }
 
   /** Ports `generateFollowup`. */
-  async draftFollowup(input: {
-    category: string;
-    title: string;
-    recipient?: string | null;
-    location?: string | null;
-  }) {
+  async draftFollowup(
+    actorId: string,
+    input: {
+      category: string;
+      title: string;
+      recipient?: string | null;
+      location?: string | null;
+    },
+  ) {
     const client = this.require();
 
     const detail = [
@@ -281,6 +362,8 @@ export class AiService {
       output_format: betaZodOutputFormat(DraftedFollowup),
     });
 
+    await this.meter(actorId, AiUsageKind.draft_followup, response.usage);
+
     const parsed = response.parsed_output;
 
     if (!parsed) {
@@ -291,7 +374,7 @@ export class AiService {
   }
 
   /** Ports `respondFollowup`. */
-  async replyToFollowup(context: string, userReply: string) {
+  async replyToFollowup(actorId: string, context: string, userReply: string) {
     const response = await this.require().messages.create({
       model: this.model,
       max_tokens: 512,
@@ -304,6 +387,8 @@ export class AiService {
       ],
     });
 
+    await this.meter(actorId, AiUsageKind.followup_reply, response.usage);
+
     const text = response.content
       .filter((block) => block.type === 'text')
       .map((block) => block.text)
@@ -311,5 +396,23 @@ export class AiService {
       .trim();
 
     return { reply: text };
+  }
+
+  /**
+   * Records a single-request operation's spend.
+   *
+   * The three one-shot routes above each make exactly one call, so folding and
+   * writing collapse into one step — unlike `streamChat`, which accumulates
+   * across iterations before it can write anything.
+   */
+  private async meter(
+    actorId: string,
+    kind: AiUsageKind,
+    usage: TokenUsage | null,
+  ): Promise<void> {
+    const totals = emptyTotals();
+    addUsage(totals, usage);
+
+    await this.usage.record(actorId, kind, this.model, totals);
   }
 }

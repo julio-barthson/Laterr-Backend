@@ -38,7 +38,29 @@ export interface SlotComputeInput {
   slotIncrementMin: number;
   rules: AvailabilityRule[];
   overrides: DateOverride[];
+  /**
+   * Bookings that block unconditionally — everything on the host's calendar
+   * that is not this event type.
+   */
   bookings: ExistingBooking[];
+  /**
+   * Bookings for the event type being computed.
+   *
+   * Kept separate because they behave differently: invitees booking the *same
+   * start* share one session and consume a seat, while a booking at any other
+   * start still blocks, since the host cannot run two sessions at once.
+   */
+  sameEventBookings?: ExistingBooking[];
+  /** Seats per session. 1 is an ordinary one-to-one event type. */
+  capacity?: number;
+  /**
+   * Busy intervals from the host's connected external calendars.
+   *
+   * Blocks exactly like a booking, buffers included: a host who wants fifteen
+   * minutes after a Laterr meeting wants it after a Google one too. Empty when
+   * no calendar is connected, which is the common case.
+   */
+  externalBusy?: Array<{ start: Date; end: Date }>;
   /** Window start, UTC, inclusive. */
   from: Date;
   /** Window end, UTC, exclusive. */
@@ -107,6 +129,27 @@ export function computeSlots(input: SlotComputeInput): string[] {
 
   const now = input.now ?? new Date();
   const earliest = now.getTime() + minNoticeMin * 60_000;
+  const capacity = Math.max(1, input.capacity ?? 1);
+  const sameEvent = input.sameEventBookings ?? [];
+
+  // Seats already taken, keyed by the exact start instant of the session.
+  const seatsByStart = new Map<number, number>();
+  for (const booking of sameEvent) {
+    const startMs = new Date(booking.startsAt).getTime();
+    seatsByStart.set(startMs, (seatsByStart.get(startMs) ?? 0) + 1);
+  }
+
+  // Sibling sessions of this same event type, widened by the buffers. The raw
+  // start is carried alongside so a candidate can recognise its own session and
+  // not treat it as a conflict.
+  const siblings = sameEvent.map((booking) => {
+    const rawStart = new Date(booking.startsAt).getTime();
+    return {
+      rawStart,
+      start: rawStart - bufferBeforeMin * 60_000,
+      end: new Date(booking.endsAt).getTime() + bufferAfterMin * 60_000,
+    };
+  });
 
   const overridesByDate = new Map<string, DateOverride>();
   for (const override of overrides) {
@@ -120,10 +163,21 @@ export function computeSlots(input: SlotComputeInput): string[] {
     rulesByWeekday.set(rule.weekday, list);
   }
 
-  const busy = bookings.map((booking) => {
+  const busy = [
+    ...bookings.map((booking) => ({
+      startsAt: booking.startsAt,
+      endsAt: booking.endsAt,
+    })),
+    // External commitments are indistinguishable from a booking as far as the
+    // grid is concerned — both simply mean the host is occupied.
+    ...(input.externalBusy ?? []).map((interval) => ({
+      startsAt: interval.start,
+      endsAt: interval.end,
+    })),
+  ].map((interval) => {
     const start =
-      new Date(booking.startsAt).getTime() - bufferBeforeMin * 60_000;
-    const end = new Date(booking.endsAt).getTime() + bufferAfterMin * 60_000;
+      new Date(interval.startsAt).getTime() - bufferBeforeMin * 60_000;
+    const end = new Date(interval.endsAt).getTime() + bufferAfterMin * 60_000;
     return [start, end] as const;
   });
 
@@ -173,6 +227,21 @@ export function computeSlots(input: SlotComputeInput): string[] {
         );
 
         if (clashes) continue;
+
+        // This session is already full. At capacity 1 the first booking fills
+        // it, which is the one-to-one behaviour.
+        if ((seatsByStart.get(startMs) ?? 0) >= capacity) continue;
+
+        // A session of this event type at a *different* start still occupies
+        // the host, so overlapping it is not bookable at any capacity.
+        const overlapsSibling = siblings.some(
+          (sibling) =>
+            sibling.rawStart !== startMs &&
+            startMs < sibling.end &&
+            endMs > sibling.start,
+        );
+
+        if (overlapsSibling) continue;
 
         slots.push(startUtc.toISOString());
       }

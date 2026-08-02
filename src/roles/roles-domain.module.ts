@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 
+import { MailModule } from '../mail/mail.module';
 import { PlansModule } from '../plans/plans.module';
+import { RoleRequestMailService } from './role-request-mail.service';
 import { RolesController } from './roles.controller';
 import { RolesService } from './roles.service';
 
@@ -9,9 +11,9 @@ import { RolesService } from './roles.service';
  * platform-role RolesGuard registered in AuthModule.
  */
 @Module({
-  imports: [PlansModule],
+  imports: [PlansModule, MailModule],
   controllers: [RolesController],
-  providers: [RolesService],
-  exports: [RolesService],
+  providers: [RolesService, RoleRequestMailService],
+  exports: [RolesService, RoleRequestMailService],
 })
 export class RolesDomainModule {}

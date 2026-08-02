@@ -1,0 +1,220 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { createHmac } from 'node:crypto';
+
+import type { EnvironmentVariables } from '../config/env.validation';
+import { PlanTier } from '../generated/prisma/enums';
+import {
+  signaturesMatch,
+  type BillingEvent,
+  type BillingProviderAdapter,
+  type CheckoutRequest,
+} from './billing-provider';
+import { isPurchasableTier } from './plans';
+
+const API = 'https://api.stripe.com/v1';
+
+/**
+ * How much clock skew a signature may carry.
+ *
+ * Stripe signs a timestamp alongside the body precisely so a captured delivery
+ * cannot be replayed forever. Without checking it, the signature alone would
+ * stay valid indefinitely.
+ */
+const TOLERANCE_SECONDS = 300;
+
+interface StripeEvent {
+  id?: string;
+  type?: string;
+  data?: { object?: Record<string, unknown> };
+}
+
+@Injectable()
+export class StripeProvider implements BillingProviderAdapter {
+  private readonly logger = new Logger(StripeProvider.name);
+
+  constructor(
+    private readonly config: ConfigService<EnvironmentVariables, true>,
+  ) {}
+
+  get configured(): boolean {
+    return Boolean(this.secretKey && this.webhookSecret);
+  }
+
+  private get secretKey(): string | undefined {
+    return this.config.get('STRIPE_SECRET_KEY', { infer: true });
+  }
+
+  private get webhookSecret(): string | undefined {
+    return this.config.get('STRIPE_WEBHOOK_SECRET', { infer: true });
+  }
+
+  async createCheckout(request: CheckoutRequest): Promise<{ url: string }> {
+    const form = new URLSearchParams({
+      mode: 'subscription',
+      'line_items[0][price]': request.priceId,
+      'line_items[0][quantity]': '1',
+      success_url: request.successUrl,
+      cancel_url: request.cancelUrl,
+      customer_email: request.email,
+      // Stripe echoes this on the session; it is the tie back to our user.
+      client_reference_id: request.userId,
+    });
+
+    // Metadata is set on the *subscription* as well as the session, because
+    // later lifecycle events (renewal, cancellation) carry the subscription
+    // only — without this they would arrive with no idea whose they are.
+    for (const [key, value] of Object.entries(request.metadata)) {
+      form.set(`metadata[${key}]`, value);
+      form.set(`subscription_data[metadata][${key}]`, value);
+    }
+
+    const session = await this.post<{ url?: string }>(
+      '/checkout/sessions',
+      form,
+    );
+
+    if (!session.url) {
+      throw new Error('Stripe returned a checkout session with no URL');
+    }
+
+    return { url: session.url };
+  }
+
+  /**
+   * Stripe-Signature is `t=<unix>,v1=<hex>,v1=<hex>…`, and the signed payload
+   * is `${t}.${rawBody}`. Multiple v1 values appear during secret rotation, so
+   * a match against any one of them is a pass.
+   */
+  verifySignature(
+    rawBody: Buffer,
+    signatureHeader: string | undefined,
+  ): boolean {
+    const secret = this.webhookSecret;
+
+    if (!secret || !signatureHeader) return false;
+
+    const parts = signatureHeader.split(',').map((part) => part.trim());
+    const timestamp = parts.find((part) => part.startsWith('t='))?.slice(2);
+
+    const provided = parts
+      .filter((part) => part.startsWith('v1='))
+      .map((part) => part.slice(3));
+
+    if (!timestamp || provided.length === 0) return false;
+
+    const age = Math.abs(Date.now() / 1000 - Number(timestamp));
+
+    if (!Number.isFinite(age) || age > TOLERANCE_SECONDS) {
+      this.logger.warn(
+        'Rejected a Stripe webhook outside the tolerance window',
+      );
+      return false;
+    }
+
+    const expected = createHmac('sha256', secret)
+      .update(`${timestamp}.${rawBody.toString('utf8')}`)
+      .digest('hex');
+
+    return provided.some((candidate) => signaturesMatch(candidate, expected));
+  }
+
+  parseEvent(payload: unknown): BillingEvent {
+    const event = payload as StripeEvent;
+    const object = event.data?.object ?? {};
+    const type = event.type ?? 'unknown';
+
+    const metadata = (object.metadata ?? {}) as Record<string, string>;
+    const userId =
+      metadata.userId ?? (object.client_reference_id as string | undefined);
+
+    const base = {
+      externalId: event.id ?? '',
+      rawType: type,
+      userId,
+      plan: this.planFrom(metadata.plan),
+      customerId: object.customer as string | undefined,
+    };
+
+    switch (type) {
+      case 'checkout.session.completed':
+        return {
+          ...base,
+          kind: 'subscription_active',
+          subscriptionId: object.subscription as string | undefined,
+        };
+
+      case 'customer.subscription.created':
+      case 'customer.subscription.updated': {
+        const status = object.status as string | undefined;
+
+        // `updated` also fires for cancellations and lapses, so the status is
+        // what decides — not the event name.
+        const active = status === 'active' || status === 'trialing';
+
+        return {
+          ...base,
+          kind: active ? 'subscription_active' : 'subscription_cancelled',
+          subscriptionId: object.id as string | undefined,
+          renewsAt: this.toDate(object.current_period_end),
+        };
+      }
+
+      case 'customer.subscription.deleted':
+        return {
+          ...base,
+          kind: 'subscription_cancelled',
+          subscriptionId: object.id as string | undefined,
+        };
+
+      case 'invoice.payment_failed':
+        return {
+          ...base,
+          kind: 'payment_failed',
+          subscriptionId: object.subscription as string | undefined,
+        };
+
+      default:
+        return { ...base, kind: 'ignored' };
+    }
+  }
+
+  async cancelAtPeriodEnd(subscriptionId: string): Promise<void> {
+    await this.post(
+      `/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      new URLSearchParams({ cancel_at_period_end: 'true' }),
+    );
+  }
+
+  private async post<T>(path: string, form: URLSearchParams): Promise<T> {
+    const response = await fetch(`${API}${path}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.secretKey ?? ''}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: form.toString(),
+    });
+
+    const body = (await response.json()) as T & {
+      error?: { message?: string };
+    };
+
+    if (!response.ok) {
+      throw new Error(
+        body.error?.message ?? `Stripe request failed with ${response.status}`,
+      );
+    }
+
+    return body;
+  }
+
+  private planFrom(value: string | undefined): PlanTier | undefined {
+    return value && isPurchasableTier(value) ? value : undefined;
+  }
+
+  private toDate(value: unknown): Date | undefined {
+    // Stripe sends seconds; Date wants milliseconds.
+    return typeof value === 'number' ? new Date(value * 1000) : undefined;
+  }
+}

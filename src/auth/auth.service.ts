@@ -19,7 +19,7 @@ import type { GoogleIdentity } from './strategies/google.strategy';
  * OWASP-recommended argon2id parameters. argon2id resists both GPU and
  * side-channel attacks, unlike argon2i or argon2d alone.
  */
-const ARGON2_OPTIONS: argon2.HashOptions = {
+export const ARGON2_OPTIONS: argon2.HashOptions = {
   type: argon2.argon2id,
   memoryCost: 19456, // 19 MiB
   timeCost: 2,
@@ -235,6 +235,36 @@ export class AuthService {
     });
 
     return rows.map((r) => r.role);
+  }
+
+  /**
+   * The parts of the session that the access token cannot be trusted to carry
+   * because they change mid-session: roles, and whether the email has been
+   * verified. Both are read fresh so /auth/me reflects a role revoked or a
+   * verification link followed since the token was minted.
+   *
+   * `hasPassword` tells the client whether to render "change password" or "set
+   * a password" — a Google-only account has no current password to ask for.
+   */
+  async currentState(userId: string): Promise<{
+    roles: AppRole[];
+    emailVerified: boolean;
+    hasPassword: boolean;
+  }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        emailVerifiedAt: true,
+        passwordHash: true,
+        roles: { select: { role: true } },
+      },
+    });
+
+    return {
+      roles: user?.roles.map((r) => r.role) ?? [],
+      emailVerified: Boolean(user?.emailVerifiedAt),
+      hasPassword: Boolean(user?.passwordHash),
+    };
   }
 
   private async claimUsername(candidate: string): Promise<string | null> {

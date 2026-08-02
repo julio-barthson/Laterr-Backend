@@ -7,6 +7,7 @@ import {
 import { AppRole } from '../generated/prisma/enums';
 import { mutateOwned, requireFound } from '../common/ownership';
 import { PrismaService } from '../prisma/prisma.service';
+import { RoleRequestMailService } from '../roles/role-request-mail.service';
 import { RolesService } from '../roles/roles.service';
 import { AuditService } from './audit.service';
 import { PlatformRoleService } from './platform-role.service';
@@ -21,6 +22,7 @@ export class AdminService {
     private readonly platformRoles: PlatformRoleService,
     private readonly roles: RolesService,
     private readonly audit: AuditService,
+    private readonly requestMail: RoleRequestMailService,
   ) {}
 
   async access(actorId: string) {
@@ -253,6 +255,13 @@ export class AdminService {
         requestId: id,
         role: request.requestedRole,
       },
+    );
+
+    await this.requestMail.sendDecided(
+      request.userId,
+      request.requestedRole,
+      decision === 'approved',
+      note,
     );
 
     return { ok: true };

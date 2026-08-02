@@ -15,6 +15,7 @@ import type { Response } from 'express';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../auth/auth.types';
 import { AiService } from './ai.service';
+import { AiUsageService } from './ai-usage.service';
 import { MAX_AUDIO_BYTES, TranscriptionService } from './transcription.service';
 import {
   ChatRequestDto,
@@ -27,6 +28,7 @@ import {
 export class AiController {
   constructor(
     private readonly ai: AiService,
+    private readonly usage: AiUsageService,
     private readonly transcription: TranscriptionService,
   ) {}
 
@@ -37,6 +39,17 @@ export class AiController {
       chat: this.ai.configured,
       voice: this.transcription.configured,
     };
+  }
+
+  /**
+   * Today's AI spend against the plan's allowance.
+   *
+   * Exposed so the UI can warn before a turn is refused rather than after —
+   * the 403 from the gate is otherwise the first the user hears of a limit.
+   */
+  @Get('usage')
+  quota(@CurrentUser() user: AuthenticatedUser) {
+    return this.usage.quota(user.id);
   }
 
   /**
@@ -65,6 +78,13 @@ export class AiController {
         'Laterr AI is not configured on this deployment.',
       );
     }
+
+    // Same reasoning as the check above, and the same reason it cannot live in
+    // the service: `streamChat` is an async generator whose body does not run
+    // until the first `next()`, by which point the headers are gone and a throw
+    // can no longer become a 403. Refusing here gives the client a real status
+    // code and a machine-readable `AI_DAILY_LIMIT` to branch on.
+    await this.usage.assertWithinDailyLimit(user.id);
 
     response.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -97,19 +117,42 @@ export class AiController {
     response.end();
   }
 
+  // The three one-shot routes gate too. They are far cheaper than a chat turn,
+  // but they are unauthenticated-by-plan model calls all the same, and leaving
+  // them ungated would make them the obvious way around the chat limit.
+
   @Post('parse-schedule')
-  parseSchedule(@Body() dto: ParseScheduleDto) {
-    return this.ai.parseSchedule(dto.text, dto.now ?? new Date().toISOString());
+  async parseSchedule(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ParseScheduleDto,
+  ) {
+    await this.usage.assertWithinDailyLimit(user.id);
+
+    return this.ai.parseSchedule(
+      user.id,
+      dto.text,
+      dto.now ?? new Date().toISOString(),
+    );
   }
 
   @Post('followups/draft')
-  draftFollowup(@Body() dto: DraftFollowupDto) {
-    return this.ai.draftFollowup(dto);
+  async draftFollowup(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: DraftFollowupDto,
+  ) {
+    await this.usage.assertWithinDailyLimit(user.id);
+
+    return this.ai.draftFollowup(user.id, dto);
   }
 
   @Post('followups/reply')
-  replyToFollowup(@Body() dto: FollowupReplyDto) {
-    return this.ai.replyToFollowup(dto.context, dto.userReply);
+  async replyToFollowup(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: FollowupReplyDto,
+  ) {
+    await this.usage.assertWithinDailyLimit(user.id);
+
+    return this.ai.replyToFollowup(user.id, dto.context, dto.userReply);
   }
 
   /**

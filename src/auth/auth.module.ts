@@ -8,8 +8,10 @@ import {
   isGoogleOAuthConfigured,
   type EnvironmentVariables,
 } from '../config/env.validation';
+import { MailModule } from '../mail/mail.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { CredentialsService } from './credentials.service';
 import { GoogleOAuthGuard } from './guards/google-oauth.guard';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { RolesGuard } from './guards/roles.guard';
@@ -51,6 +53,7 @@ const googleStrategyProvider: Provider = {
 @Module({
   imports: [
     ConfigModule,
+    MailModule,
     PassportModule.register({ defaultStrategy: 'jwt', session: false }),
     // Secrets are passed per-signing-call in TokenService, since access and
     // refresh tokens use different ones.
@@ -60,6 +63,7 @@ const googleStrategyProvider: Provider = {
   providers: [
     AuthService,
     TokenService,
+    CredentialsService,
     JwtStrategy,
     googleStrategyProvider,
     GoogleOAuthGuard,
@@ -70,6 +74,6 @@ const googleStrategyProvider: Provider = {
     { provide: APP_GUARD, useClass: JwtAuthGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
   ],
-  exports: [AuthService, TokenService, WorkspaceGuard],
+  exports: [AuthService, TokenService, CredentialsService, WorkspaceGuard],
 })
 export class AuthModule {}

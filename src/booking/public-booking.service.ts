@@ -6,9 +6,16 @@ import {
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 
+import { CalendarService } from '../calendar/calendar.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { computeSlots, type DateOverride } from './availability';
-import { buildIcs, googleCalendarUrl, outlookCalendarUrl } from './ics';
+import { BookingMailService } from './booking-mail.service';
+import {
+  buildIcs,
+  googleCalendarUrl,
+  icsSequence,
+  outlookCalendarUrl,
+} from './ics';
 import { utcToZonedParts } from './tz';
 import type {
   CancelBookingDto,
@@ -74,7 +81,11 @@ const PUBLIC_EVENT_SELECT = {
 
 @Injectable()
 export class PublicBookingService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly bookingMail: BookingMailService,
+    private readonly calendar: CalendarService,
+  ) {}
 
   /** Host card plus their publicly bookable event types. */
   async findHost(username: string) {
@@ -152,7 +163,7 @@ export class PublicBookingService {
       return { host, eventType: event, timezone: 'UTC', slots: [] };
     }
 
-    const [overrides, bookings] = await Promise.all([
+    const [overrides, bookings, externalBusy] = await Promise.all([
       this.prisma.dateOverride.findMany({
         where: { ownerId: event.ownerId },
         select: {
@@ -169,9 +180,22 @@ export class PublicBookingService {
           startsAt: { lt: to },
           endsAt: { gt: from },
         },
-        select: { startsAt: true, endsAt: true },
+        select: { startsAt: true, endsAt: true, eventTypeId: true },
       }),
+      // Whatever the host is already committed to outside Laterr. Returns an
+      // empty array when no calendar is connected, and fails open rather than
+      // blanking the page if the provider is unreachable — see CalendarService.
+      this.calendar.busyForHost(event.ownerId, from, to),
     ]);
+
+    // Bookings of this same event type fill seats rather than blocking, so the
+    // engine has to tell them apart from the rest of the host's calendar.
+    const sameEventBookings = bookings.filter(
+      (booking) => booking.eventTypeId === event.id,
+    );
+    const otherBookings = bookings.filter(
+      (booking) => booking.eventTypeId !== event.id,
+    );
 
     const slots = computeSlots({
       hostTz: schedule.timezone,
@@ -186,7 +210,10 @@ export class PublicBookingService {
         endMin: rule.endMin,
       })),
       overrides: overrides.map(toDateOverride),
-      bookings,
+      bookings: otherBookings,
+      sameEventBookings,
+      capacity: event.capacity,
+      externalBusy,
       from,
       to,
       now,
@@ -219,27 +246,53 @@ export class PublicBookingService {
 
     this.assertRequiredAnswered(questions, dto.answers);
 
+    // Checked before the transaction, not inside it: this is a network call to
+    // Google, and holding a serializable transaction open across one would be a
+    // long lock for no benefit. A commitment added in the intervening
+    // milliseconds is missed, which is the same exposure the picker already has.
+    await this.assertFreeExternally(event.ownerId, startsAt, endsAt);
+
     // Serializable isolation, not a bare read-then-write. The original checked
     // for a clash and then inserted in two separate statements, so two requests
     // for the same slot could both pass the check and double-book the host.
     // Postgres aborts one of two conflicting serializable transactions, which
     // surfaces below as a 409.
     try {
-      return await this.prisma.$transaction(
+      const booking = await this.prisma.$transaction(
         async (tx) => {
-          const clash = await tx.booking.findFirst({
+          // Overlapping bookings fall into three cases, and only one of them
+          // is allowed. Mirrors computeSlots — if the two ever disagree, the
+          // picker offers slots the writer then rejects.
+          const overlapping = await tx.booking.findMany({
             where: {
               hostId: event.ownerId,
               status: { not: 'cancelled' },
               startsAt: { lt: endsAt },
               endsAt: { gt: startsAt },
             },
-            select: { id: true },
+            select: { id: true, eventTypeId: true, startsAt: true },
           });
 
-          if (clash) {
+          const blocking = overlapping.filter(
+            (other) =>
+              other.eventTypeId !== event.id ||
+              other.startsAt.getTime() !== startsAt.getTime(),
+          );
+
+          if (blocking.length > 0) {
             throw new ConflictException(
               'That time was just taken. Please pick another slot.',
+            );
+          }
+
+          // What is left shares this exact session, so it is a seat question.
+          const seatsTaken = overlapping.length - blocking.length;
+
+          if (seatsTaken >= event.capacity) {
+            throw new ConflictException(
+              event.capacity === 1
+                ? 'That time was just taken. Please pick another slot.'
+                : 'That session is now full. Please pick another time.',
             );
           }
 
@@ -284,6 +337,18 @@ export class PublicBookingService {
         },
         { isolationLevel: 'Serializable' },
       );
+
+      // Before the confirmation mail, so the link is in it. Never inside the
+      // transaction: a serialization failure rolls back and Postgres may retry,
+      // which would leave orphaned Google events behind.
+      await this.attachMeetLink(event, booking.id, dto, startsAt, endsAt);
+
+      // After the commit, never inside it. A serialization failure rolls the
+      // transaction back and Postgres may retry it, so emailing from within
+      // would announce bookings that do not exist — and announce some twice.
+      await this.bookingMail.sendBookingConfirmed(booking.id);
+
+      return booking;
     } catch (error) {
       if (this.isSerializationFailure(error)) {
         throw new ConflictException(
@@ -374,6 +439,8 @@ export class PublicBookingService {
         inviteeEmail: true,
         locationDetails: true,
         meetingUrl: true,
+        createdAt: true,
+        updatedAt: true,
         eventType: { select: { name: true, description: true } },
         host: { select: { email: true } },
       },
@@ -393,13 +460,24 @@ export class PublicBookingService {
       url: booking.meetingUrl ?? undefined,
       organizerEmail: booking.host.email,
       attendeeEmail: booking.inviteeEmail,
+      // Same UID as the emailed invite, so this download has to carry the same
+      // revision. Left at the default, a file fetched after a reschedule would
+      // look older than the invite already in the recipient's calendar and be
+      // discarded as stale — the METHOD stays PUBLISH, since a download is not
+      // an invitation.
+      sequence: icsSequence(booking.createdAt, booking.updatedAt),
     });
   }
 
   async cancelByToken(token: string, dto: CancelBookingDto) {
     const booking = await this.prisma.booking.findUnique({
       where: { cancelToken: token },
-      select: { id: true, status: true },
+      select: {
+        id: true,
+        status: true,
+        externalEventId: true,
+        externalConnectionId: true,
+      },
     });
 
     if (!booking) {
@@ -419,6 +497,19 @@ export class PublicBookingService {
       },
     });
 
+    // Take the meeting off the host's calendar. After the cancellation is
+    // recorded and swallowing its own failures — leaving a stale event behind
+    // is far better than refusing to cancel because Google was unreachable.
+    if (booking.externalEventId && booking.externalConnectionId) {
+      await this.calendar.removeMeetEvent(
+        booking.externalConnectionId,
+        booking.externalEventId,
+      );
+    }
+
+    // Reached through the cancel token, which only the invitee holds.
+    await this.bookingMail.sendBookingCancelled(booking.id, 'invitee');
+
     return { ok: true };
   }
 
@@ -431,8 +522,16 @@ export class PublicBookingService {
         status: true,
         startsAt: true,
         endsAt: true,
+        eventTypeId: true,
+        inviteeTimezone: true,
+        externalEventId: true,
+        externalConnectionId: true,
         eventType: {
-          select: { durationMinutes: true, minNoticeMin: true },
+          select: {
+            durationMinutes: true,
+            minNoticeMin: true,
+            capacity: true,
+          },
         },
       },
     });
@@ -464,10 +563,14 @@ export class PublicBookingService {
       throw new BadRequestException('That time is too soon to book');
     }
 
+    await this.assertFreeExternally(booking.hostId, startsAt, endsAt);
+
     try {
-      return await this.prisma.$transaction(
+      const updated = await this.prisma.$transaction(
         async (tx) => {
-          const clash = await tx.booking.findFirst({
+          // Same three cases as createBooking: only an exact-start booking of
+          // the same event type is a seatmate rather than a conflict.
+          const overlapping = await tx.booking.findMany({
             where: {
               hostId: booking.hostId,
               id: { not: booking.id },
@@ -475,12 +578,28 @@ export class PublicBookingService {
               startsAt: { lt: endsAt },
               endsAt: { gt: startsAt },
             },
-            select: { id: true },
+            select: { id: true, eventTypeId: true, startsAt: true },
           });
 
-          if (clash) {
+          const blocking = overlapping.filter(
+            (other) =>
+              other.eventTypeId !== booking.eventTypeId ||
+              other.startsAt.getTime() !== startsAt.getTime(),
+          );
+
+          if (blocking.length > 0) {
             throw new ConflictException(
               'That time was just taken. Please pick another slot.',
+            );
+          }
+
+          const seatsTaken = overlapping.length - blocking.length;
+
+          if (seatsTaken >= booking.eventType.capacity) {
+            throw new ConflictException(
+              booking.eventType.capacity === 1
+                ? 'That time was just taken. Please pick another slot.'
+                : 'That session is now full. Please pick another time.',
             );
           }
 
@@ -505,6 +624,25 @@ export class PublicBookingService {
         },
         { isolationLevel: 'Serializable' },
       );
+
+      // Outside the transaction, as with createBooking — a retried
+      // serializable transaction would otherwise send the update twice.
+      // Move the host's calendar entry to match. Best-effort and after the
+      // commit: the reschedule is already durable, and the Meet link stays the
+      // same because the event is patched rather than recreated.
+      if (booking.externalEventId && booking.externalConnectionId) {
+        await this.calendar.moveMeetEvent({
+          connectionId: booking.externalConnectionId,
+          eventId: booking.externalEventId,
+          startsAt,
+          endsAt,
+          timezone: booking.inviteeTimezone,
+        });
+      }
+
+      await this.bookingMail.sendBookingRescheduled(updated.id);
+
+      return updated;
     } catch (error) {
       if (this.isSerializationFailure(error)) {
         throw new ConflictException(
@@ -513,6 +651,86 @@ export class PublicBookingService {
       }
 
       throw error;
+    }
+  }
+
+  /**
+   * Give a Google Meet booking a real link.
+   *
+   * Only for `google_meet` event types with no link already configured: a host
+   * who typed their own permanent room into `locationDetails` meant it, and
+   * generating a second one would be worse than doing nothing.
+   *
+   * Best-effort throughout. The booking is already committed and confirmed, so
+   * every failure path here leaves it intact with no link — exactly the state
+   * every booking was in before this existed, and one the host can fix by
+   * pasting a link from the meetings page.
+   */
+  private async attachMeetLink(
+    event: {
+      id: string;
+      name: string;
+      ownerId: string;
+      locationType: string;
+      locationDetails: string | null;
+    },
+    bookingId: string,
+    dto: CreateBookingDto,
+    startsAt: Date,
+    endsAt: Date,
+  ): Promise<void> {
+    if (event.locationType !== 'google_meet') return;
+    if (event.locationDetails) return;
+
+    const created = await this.calendar.createMeetLink({
+      hostId: event.ownerId,
+      bookingId,
+      summary: `${event.name} with ${dto.inviteeName}`,
+      description: dto.notes ?? undefined,
+      startsAt,
+      endsAt,
+      attendeeEmails: [dto.inviteeEmail],
+      // The invitee's zone, so the host's calendar entry reads in the timezone
+      // the meeting was actually agreed in.
+      timezone: dto.inviteeTimezone,
+    });
+
+    if (!created) return;
+
+    await this.prisma.booking.update({
+      where: { id: bookingId },
+      data: {
+        meetingUrl: created.meetingUrl,
+        externalEventId: created.eventId,
+        externalConnectionId: created.connectionId,
+      },
+    });
+  }
+
+  /**
+   * Refuse a time the host is externally committed to.
+   *
+   * The picker already hides these, so reaching this is either a stale page or
+   * a direct POST. Enforcing it here is what makes the calendar connection a
+   * real constraint rather than a display filter.
+   */
+  private async assertFreeExternally(
+    hostId: string,
+    startsAt: Date,
+    endsAt: Date,
+  ): Promise<void> {
+    const busy = await this.calendar.busyForHost(hostId, startsAt, endsAt);
+
+    const conflict = busy.some(
+      (interval) =>
+        startsAt.getTime() < interval.end.getTime() &&
+        endsAt.getTime() > interval.start.getTime(),
+    );
+
+    if (conflict) {
+      throw new ConflictException(
+        'That time was just taken. Please pick another slot.',
+      );
     }
   }
 

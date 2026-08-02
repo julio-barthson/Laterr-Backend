@@ -1,5 +1,7 @@
-import { Type, plainToInstance } from 'class-transformer';
+import { Transform, Type, plainToInstance } from 'class-transformer';
 import {
+  IsBoolean,
+  IsEmail,
   IsEnum,
   IsInt,
   IsOptional,
@@ -106,6 +108,31 @@ export class EnvironmentVariables {
   @IsOptional()
   GOOGLE_CALLBACK_URL?: string;
 
+  /**
+   * Where Google returns a host after they consent to calendar access.
+   *
+   * Separate from GOOGLE_CALLBACK_URL because the two flows are different:
+   * that one authenticates a visitor, this one attaches a calendar to an
+   * already-signed-in account and asks for a different scope. Both URIs must be
+   * registered on the Google Cloud credential.
+   */
+  @IsString()
+  @IsOptional()
+  GOOGLE_CALENDAR_CALLBACK_URL?: string;
+
+  /**
+   * 32-byte key encrypting stored OAuth tokens, as base64 or 64 hex characters.
+   *
+   * Optional so the app boots without it — calendar connections simply refuse
+   * to open. It must never be rotated casually: every stored token becomes
+   * unreadable, and every host has to reconnect.
+   *
+   *   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+   */
+  @IsString()
+  @IsOptional()
+  TOKEN_ENCRYPTION_KEY?: string;
+
   // --- AI -------------------------------------------------------------------
 
   /**
@@ -164,6 +191,152 @@ export class EnvironmentVariables {
   @IsString()
   @IsOptional()
   R2_PUBLIC_URL?: string;
+
+  // --- Mailjet (optional) ---------------------------------------------------
+  // Transactional email: password resets, email verification, security
+  // notices. Same degradation contract as Google/R2/AI — missing credentials
+  // leave the app booting and every other feature working. What changes is
+  // that MailService logs the message (link included) instead of sending it,
+  // so the reset flow stays testable locally without credentials.
+
+  @IsString()
+  @IsOptional()
+  MAILJET_API_PUBLIC_KEY?: string;
+
+  @IsString()
+  @IsOptional()
+  MAILJET_API_PRIVATE_KEY?: string;
+
+  /**
+   * The From: address. Mailjet rejects a send outright unless this exact
+   * address (or its domain) is validated in the account, so it is not
+   * interchangeable with the support address below.
+   */
+  @IsEmail()
+  @IsOptional()
+  SENDER_EMAIL_ADDRESS?: string;
+
+  /** Reply-To on user-facing mail, and shown in email footers. */
+  @IsEmail()
+  @IsOptional()
+  SUPPORT_EMAIL_ADDRESS?: string;
+
+  /** Destination for internal/operational notices. Never shown to users. */
+  @IsEmail()
+  @IsOptional()
+  ADMIN_EMAIL_ADDRESS?: string;
+
+  @IsString()
+  @IsOptional()
+  SUPPORT_PHONE_NUMBER?: string;
+
+  /**
+   * How long a password-reset link stays valid. Short by design: the link is a
+   * bearer credential sitting in an inbox, and a stale one is pure risk.
+   */
+  @Type(() => Number)
+  @IsInt()
+  @Min(5)
+  @Max(1440)
+  PASSWORD_RESET_TTL_MINUTES = 60;
+
+  /**
+   * Longer than the reset window on purpose. A verification link that expires
+   * while someone is away from their desk costs them nothing but a re-send,
+   * whereas an expired reset link strands a locked-out user.
+   */
+  @Type(() => Number)
+  @IsInt()
+  @Min(60)
+  @Max(20160)
+  EMAIL_VERIFICATION_TTL_MINUTES = 1440;
+
+  // --- Booking reminders ----------------------------------------------------
+
+  /**
+   * How far ahead of a booking its reminder goes out. 24 hours by default,
+   * which is what every comparable product sends.
+   *
+   * Exactly one reminder per booking, because `Booking.reminderSentAt` is a
+   * single column and is what makes the send idempotent. A second reminder (the
+   * usual pairing is 24h and 1h) needs another column to track it — one column
+   * cannot record two independent sends without re-sending the first on every
+   * sweep.
+   */
+  @Type(() => Number)
+  @IsInt()
+  @Min(5)
+  @Max(10080)
+  BOOKING_REMINDER_LEAD_MINUTES = 1440;
+
+  /**
+   * Turns the reminder sweep off entirely. Set false on any instance that
+   * should not run background jobs — a worker split, or a local machine you do
+   * not want mailing real invitees.
+   */
+  @Transform(({ value }) => value !== 'false' && value !== false)
+  @IsBoolean()
+  BOOKING_REMINDERS_ENABLED = true;
+
+  /**
+   * Turns the post-event AI check-in sweep off entirely.
+   *
+   * Separate from BOOKING_REMINDERS_ENABLED because this one spends money:
+   * every follow-up is a model call, so an instance may reasonably want
+   * reminders without check-ins.
+   */
+  // --- Billing ---------------------------------------------------------------
+  // Both processors are optional: without keys the checkout route answers 503
+  // and the pricing page hides the buy buttons, same as every other
+  // integration here. Per-tier price ids are read straight from process.env by
+  // priceEnvKey() rather than declared individually — there are twelve of them
+  // (2 processors x 3 tiers x 2 intervals) and listing each would be noise.
+
+  @IsString()
+  @IsOptional()
+  STRIPE_SECRET_KEY?: string;
+
+  /**
+   * Separate from the secret key: Stripe signs webhooks with a per-endpoint
+   * secret, shown once when the endpoint is created in the dashboard.
+   */
+  @IsString()
+  @IsOptional()
+  STRIPE_WEBHOOK_SECRET?: string;
+
+  /**
+   * Paystack signs webhooks with this same key — it has no separate webhook
+   * secret, which is why the key alone is enough to mark it configured.
+   */
+  @IsString()
+  @IsOptional()
+  PAYSTACK_SECRET_KEY?: string;
+
+  /**
+   * Turns off the sweep that drops cancelled subscriptions to trial at the end
+   * of their paid period. Off means cancellations never take effect, so this is
+   * only for an instance that should run no background jobs at all.
+   */
+  @Transform(({ value }) => value !== 'false' && value !== false)
+  @IsBoolean()
+  SUBSCRIPTION_SWEEP_ENABLED = true;
+
+  @Transform(({ value }) => value !== 'false' && value !== false)
+  @IsBoolean()
+  FOLLOWUPS_ENABLED = true;
+
+  /**
+   * How far back the sweep will reach for events it has not greeted yet.
+   *
+   * Without a floor, enabling the feature on an existing database would draft a
+   * check-in for every schedule ever completed and mail the user a wall of
+   * them. A day is long enough to survive a short outage.
+   */
+  @Type(() => Number)
+  @IsInt()
+  @Min(30)
+  @Max(10080)
+  FOLLOWUP_MAX_AGE_MINUTES = 1440;
 }
 
 /** True only when every R2 variable is configured. */
@@ -180,6 +353,25 @@ export function isR2Configured(env: {
     env.R2_SECRET_ACCESS_KEY &&
     env.R2_BUCKET &&
     env.R2_PUBLIC_URL,
+  );
+}
+
+/**
+ * True only when Mailjet can actually send: both keys plus a From: address.
+ *
+ * SUPPORT_EMAIL_ADDRESS is deliberately excluded — it only affects Reply-To and
+ * footer copy, and a missing one should degrade the email's contents, not
+ * silently disable password resets for the whole deployment.
+ */
+export function isMailjetConfigured(env: {
+  MAILJET_API_PUBLIC_KEY?: string;
+  MAILJET_API_PRIVATE_KEY?: string;
+  SENDER_EMAIL_ADDRESS?: string;
+}): boolean {
+  return Boolean(
+    env.MAILJET_API_PUBLIC_KEY &&
+    env.MAILJET_API_PRIVATE_KEY &&
+    env.SENDER_EMAIL_ADDRESS,
   );
 }
 

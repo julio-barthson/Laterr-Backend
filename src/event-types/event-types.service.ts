@@ -1,7 +1,16 @@
-import { ConflictException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+} from '@nestjs/common';
 
 import { mutateOwned, requireFound } from '../common/ownership';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  bookabilityProblems,
+  longestWindowMin,
+  type BookabilitySettings,
+} from './bookability';
 import type {
   CreateEventTypeDto,
   EventQuestionDto,
@@ -43,6 +52,8 @@ export class EventTypesService {
   }
 
   async create(actorId: string, dto: CreateEventTypeDto) {
+    await this.assertBookable(actorId, dto);
+
     // Destructured rather than field-mapped: the DTO's remaining keys match the
     // Prisma column names exactly, and a helper taking Partial<> would widen
     // every required field to optional.
@@ -73,7 +84,11 @@ export class EventTypesService {
   async update(actorId: string, id: string, dto: UpdateEventTypeDto) {
     // Prove ownership before touching anything. `updateMany` cannot be combined
     // with a nested question write, so the check has to be explicit here.
-    await this.assertOwned(actorId, id);
+    const current = await this.assertOwned(actorId, id);
+
+    // A PATCH can make the event unbookable by moving a single field, so the
+    // check runs against the merged result rather than the patch alone.
+    await this.assertBookable(actorId, { ...current, ...dto });
 
     const { questions, ...scalars } = dto;
 
@@ -136,13 +151,46 @@ export class EventTypesService {
     return this.findOne(actorId, id);
   }
 
-  private async assertOwned(actorId: string, id: string): Promise<void> {
+  private async assertOwned(
+    actorId: string,
+    id: string,
+  ): Promise<BookabilitySettings> {
     const owned = await this.prisma.eventType.findFirst({
       where: { id, ownerId: actorId },
-      select: { id: true },
+      select: {
+        durationMinutes: true,
+        minNoticeMin: true,
+        rollingDays: true,
+        slotIncrementMin: true,
+      },
     });
 
-    requireFound(owned, 'Event type');
+    return requireFound(owned, 'Event type');
+  }
+
+  /**
+   * Reject settings that can never yield a slot.
+   *
+   * Checked here rather than in the DTO because one half of it depends on the
+   * host's availability schedule, which class-validator cannot reach.
+   */
+  private async assertBookable(
+    actorId: string,
+    settings: BookabilitySettings,
+  ): Promise<void> {
+    const schedule = await this.prisma.availabilitySchedule.findFirst({
+      where: { ownerId: actorId, isDefault: true },
+      select: { rules: { select: { startMin: true, endMin: true } } },
+    });
+
+    const problems = bookabilityProblems(
+      settings,
+      schedule ? longestWindowMin(schedule.rules) : null,
+    );
+
+    if (problems.length > 0) {
+      throw new BadRequestException(problems);
+    }
   }
 
   private questionData(question: EventQuestionDto, actorId: string) {

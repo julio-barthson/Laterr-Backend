@@ -8,6 +8,7 @@ import { AppRole } from '../generated/prisma/enums';
 import { mutateOwned } from '../common/ownership';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { RoleRequestMailService } from './role-request-mail.service';
 import type { CreateRoleRequestDto } from './dto/role-request.dto';
 
 @Injectable()
@@ -15,6 +16,7 @@ export class RolesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly plans: PlanAccessService,
+    private readonly requestMail: RoleRequestMailService,
   ) {}
 
   /** Whether the caller's plan unlocks role requests. */
@@ -73,7 +75,7 @@ export class RolesService {
       );
     }
 
-    return this.prisma.roleRequest.create({
+    const created = await this.prisma.roleRequest.create({
       data: {
         userId: actorId,
         requestedRole: dto.requestedRole,
@@ -87,6 +89,10 @@ export class RolesService {
         createdAt: true,
       },
     });
+
+    await this.requestMail.sendSubmitted(created.id);
+
+    return created;
   }
 
   /**

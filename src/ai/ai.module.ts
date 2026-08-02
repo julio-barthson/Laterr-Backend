@@ -11,6 +11,8 @@ import { WorkspacesModule } from '../workspaces/workspaces.module';
 import { AiController } from './ai.controller';
 import { AiService } from './ai.service';
 import { AiToolsService } from './ai-tools.service';
+import { AiUsageService } from './ai-usage.service';
+import { CheckInSweeperService } from './checkin-sweeper.service';
 import { TranscriptionService } from './transcription.service';
 
 /**
@@ -33,6 +35,12 @@ import { TranscriptionService } from './transcription.service';
     RolesDomainModule,
   ],
   controllers: [AiController],
-  providers: [AiService, AiToolsService, TranscriptionService],
+  providers: [
+    AiService,
+    AiToolsService,
+    AiUsageService,
+    CheckInSweeperService,
+    TranscriptionService,
+  ],
 })
 export class AiModule {}

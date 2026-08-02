@@ -361,3 +361,177 @@ describe('computeSlots — host timezone', () => {
     expect(new Set(slots).size).toBe(slots.length);
   });
 });
+
+describe('computeSlots — group capacity', () => {
+  /** Two invitees already on the 09:00 session of the event being computed. */
+  const twoAtNine = [
+    {
+      startsAt: '2026-09-01T09:00:00Z',
+      endsAt: '2026-09-01T09:30:00Z',
+    },
+    {
+      startsAt: '2026-09-01T09:00:00Z',
+      endsAt: '2026-09-01T09:30:00Z',
+    },
+  ];
+
+  it('keeps a group slot open while seats remain', () => {
+    const slots = computeSlots(
+      input({ capacity: 5, sameEventBookings: twoAtNine }),
+    );
+
+    expect(slots.map(hhmm)).toContain('09:00');
+  });
+
+  it('drops the slot once the session is full', () => {
+    const slots = computeSlots(
+      input({ capacity: 2, sameEventBookings: twoAtNine }),
+    );
+
+    expect(slots.map(hhmm)).not.toContain('09:00');
+    // The rest of the day is untouched — only that one session filled up.
+    expect(slots.map(hhmm)).toContain('09:30');
+  });
+
+  it('treats capacity 1 exactly as a one-to-one booking', () => {
+    const slots = computeSlots(
+      input({
+        capacity: 1,
+        sameEventBookings: [twoAtNine[0]],
+      }),
+    );
+
+    expect(slots.map(hhmm)).not.toContain('09:00');
+    expect(slots.map(hhmm)).toContain('09:30');
+  });
+
+  it('defaults to one seat when capacity is not given', () => {
+    const slots = computeSlots(input({ sameEventBookings: [twoAtNine[0]] }));
+
+    expect(slots.map(hhmm)).not.toContain('09:00');
+  });
+
+  it('blocks a candidate overlapping a session at a different start', () => {
+    // A 60-minute event stepping every 30: 08:30 would run into the 09:00
+    // session, and the host cannot hold two sessions at once.
+    const slots = computeSlots(
+      input({
+        durationMin: 60,
+        slotIncrementMin: 30,
+        capacity: 5,
+        sameEventBookings: [
+          { startsAt: '2026-09-01T09:00:00Z', endsAt: '2026-09-01T10:00:00Z' },
+        ],
+      }),
+    );
+
+    expect(slots.map(hhmm)).not.toContain('08:30');
+    expect(slots.map(hhmm)).toContain('09:00');
+    expect(slots.map(hhmm)).not.toContain('09:30');
+  });
+
+  it('still blocks on another event type at the same instant', () => {
+    // Capacity governs seats within one event type, never the host's calendar.
+    const slots = computeSlots(
+      input({
+        capacity: 5,
+        bookings: [
+          { startsAt: '2026-09-01T09:00:00Z', endsAt: '2026-09-01T09:30:00Z' },
+        ],
+      }),
+    );
+
+    expect(slots.map(hhmm)).not.toContain('09:00');
+  });
+
+  it('applies buffers to a sibling session but not to its own seatmates', () => {
+    const slots = computeSlots(
+      input({
+        capacity: 5,
+        bufferBeforeMin: 15,
+        bufferAfterMin: 15,
+        sameEventBookings: twoAtNine,
+      }),
+    );
+
+    // Its own 09:00 session is still joinable despite the 15-minute buffers…
+    expect(slots.map(hhmm)).toContain('09:00');
+    // …while the slots the buffers cover on either side are not.
+    expect(slots.map(hhmm)).not.toContain('08:30');
+    expect(slots.map(hhmm)).not.toContain('09:30');
+  });
+});
+
+describe('computeSlots — external calendar busy', () => {
+  const busy = (from: string, to: string) => ({
+    start: new Date(`2026-09-01T${from}:00Z`),
+    end: new Date(`2026-09-01T${to}:00Z`),
+  });
+
+  it('removes slots the host is externally committed to', () => {
+    const slots = computeSlots(
+      input({ externalBusy: [busy('10:00', '11:00')] }),
+    );
+
+    expect(slots.map(hhmm)).not.toContain('10:00');
+    expect(slots.map(hhmm)).not.toContain('10:30');
+    expect(slots.map(hhmm)).toContain('09:00');
+    expect(slots.map(hhmm)).toContain('11:00');
+  });
+
+  it('changes nothing when no calendar is connected', () => {
+    expect(computeSlots(input({ externalBusy: [] }))).toEqual(
+      computeSlots(input()),
+    );
+  });
+
+  it('applies the event buffers to external commitments too', () => {
+    // A host wanting 15 minutes after a Laterr meeting wants it after a Google
+    // one as well, so the buffer widens external busy the same way.
+    const slots = computeSlots(
+      input({
+        bufferBeforeMin: 15,
+        bufferAfterMin: 15,
+        externalBusy: [busy('10:00', '11:00')],
+      }),
+    );
+
+    expect(slots.map(hhmm)).not.toContain('09:30');
+    expect(slots.map(hhmm)).not.toContain('11:00');
+    expect(slots.map(hhmm)).toContain('09:00');
+    expect(slots.map(hhmm)).toContain('11:30');
+  });
+
+  it('blocks a group session the host is externally busy for', () => {
+    // Capacity governs seats within the event type; it never overrides the
+    // host being genuinely occupied elsewhere.
+    const slots = computeSlots(
+      input({ capacity: 10, externalBusy: [busy('09:00', '09:30')] }),
+    );
+
+    expect(slots.map(hhmm)).not.toContain('09:00');
+  });
+
+  it('drops an all-day external block entirely', () => {
+    const slots = computeSlots(
+      input({ externalBusy: [busy('00:00', '23:59')] }),
+    );
+
+    expect(slots).toHaveLength(0);
+  });
+
+  it('combines external busy with existing bookings', () => {
+    const slots = computeSlots(
+      input({
+        bookings: [
+          { startsAt: '2026-09-01T09:00:00Z', endsAt: '2026-09-01T09:30:00Z' },
+        ],
+        externalBusy: [busy('10:00', '10:30')],
+      }),
+    );
+
+    expect(slots.map(hhmm)).not.toContain('09:00');
+    expect(slots.map(hhmm)).not.toContain('10:00');
+    expect(slots.map(hhmm)).toContain('09:30');
+  });
+});

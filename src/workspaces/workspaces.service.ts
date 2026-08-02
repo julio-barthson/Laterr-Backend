@@ -3,11 +3,16 @@ import {
   ForbiddenException,
   GoneException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { randomBytes } from 'node:crypto';
 
+import type { EnvironmentVariables } from '../config/env.validation';
 import { WorkspaceRole } from '../generated/prisma/enums';
+import { MailService } from '../mail/mail.service';
+import { workspaceInviteEmail } from '../mail/templates/notifications';
 import { mutateOwned, requireFound } from '../common/ownership';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -52,9 +57,13 @@ const INVITE_SELECT = {
 
 @Injectable()
 export class WorkspacesService {
+  private readonly logger = new Logger(WorkspacesService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly plans: PlanAccessService,
+    private readonly config: ConfigService<EnvironmentVariables, true>,
+    private readonly mail: MailService,
   ) {}
 
   /** Workspaces the caller belongs to, with their own role attached. */
@@ -255,7 +264,7 @@ export class WorkspacesService {
       );
     }
 
-    return this.prisma.workspaceInvite.create({
+    const invite = await this.prisma.workspaceInvite.create({
       data: {
         workspaceId: context.workspaceId,
         invitedEmail: dto.email,
@@ -264,8 +273,73 @@ export class WorkspacesService {
         code: randomBytes(12).toString('hex'),
         expiresAt: new Date(Date.now() + INVITE_TTL_MS),
       },
+      select: {
+        ...INVITE_SELECT,
+        code: true,
+        expiresAt: true,
+        workspace: { select: { name: true } },
+        invitedBy: {
+          select: { email: true, profile: { select: { displayName: true } } },
+        },
+      },
+    });
+
+    this.sendInviteEmail(invite);
+
+    // Deliberately not spreading `invite`: the extra relations were selected to
+    // write the email, and the controller's response shape is INVITE_SELECT.
+    // Returning the joined rows would widen the API by accident.
+    return this.prisma.workspaceInvite.findUniqueOrThrow({
+      where: { id: invite.id },
       select: INVITE_SELECT,
     });
+  }
+
+  /**
+   * Deliver an invite.
+   *
+   * Detached: an invite is created whether or not the email lands, and the code
+   * is still visible to owners and admins in the workspace UI. Failing the
+   * request because Mailjet was slow would destroy an invite that exists.
+   */
+  private sendInviteEmail(invite: {
+    invitedEmail: string;
+    role: WorkspaceRole;
+    code: string;
+    expiresAt: Date;
+    workspace: { name: string };
+    invitedBy: {
+      email: string;
+      profile: { displayName: string | null } | null;
+    };
+  }): void {
+    const frontend = this.config
+      .get('FRONTEND_URL', { infer: true })
+      .replace(/\/$/, '');
+
+    const inviterName =
+      invite.invitedBy.profile?.displayName ?? invite.invitedBy.email;
+
+    void this.mail
+      .send({
+        to: invite.invitedEmail,
+        // So the recipient can ask "what is this?" of the person who sent it.
+        replyTo: invite.invitedBy.email,
+        retry: true,
+        ...workspaceInviteEmail({
+          workspaceName: invite.workspace.name,
+          inviterName,
+          role: invite.role,
+          code: invite.code,
+          acceptUrl: `${frontend}/workspaces?invite=${encodeURIComponent(invite.code)}`,
+          expiresAt: invite.expiresAt,
+          supportEmail: this.mail.supportEmail,
+        }),
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.error(`Failed to dispatch workspace invite: ${message}`);
+      });
   }
 
   /**

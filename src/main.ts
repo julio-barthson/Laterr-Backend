@@ -8,7 +8,10 @@ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import type { EnvironmentVariables } from './config/env.validation';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
+  // rawBody keeps the unparsed request buffer alongside the parsed body. Stripe
+  // and Paystack both sign the exact bytes they sent, so re-serialising the
+  // parsed object produces a different string and every signature fails.
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   const config = app.get(ConfigService<EnvironmentVariables, true>);
 
   app.setGlobalPrefix('api');

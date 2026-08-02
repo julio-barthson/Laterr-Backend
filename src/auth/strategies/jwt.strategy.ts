@@ -5,6 +5,7 @@ import type { Request } from 'express';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 
 import type { EnvironmentVariables } from '../../config/env.validation';
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   ACCESS_TOKEN_COOKIE,
   type AccessTokenPayload,
@@ -23,7 +24,10 @@ function extractFromCookie(request: Request): string | null {
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
-  constructor(config: ConfigService<EnvironmentVariables, true>) {
+  constructor(
+    config: ConfigService<EnvironmentVariables, true>,
+    private readonly prisma: PrismaService,
+  ) {
     super({
       jwtFromRequest: ExtractJwt.fromExtractors([
         extractFromCookie,
@@ -35,13 +39,35 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   }
 
   /**
-   * Passport has already verified the signature and expiry. This only shapes
-   * the payload into the object the rest of the app consumes — no database
-   * read, which is what keeps authenticated requests to one round-trip.
+   * Passport has already verified the signature and expiry. What remains is the
+   * one thing a signature cannot express: whether the session was killed after
+   * the token was minted.
+   *
+   * This costs one indexed primary-key lookup per authenticated request, which
+   * is a deliberate trade. Without it, revoking refresh tokens on a password
+   * change does not end the session — the access token is stateless and stays
+   * valid until its own `exp`, leaving whoever prompted the reset signed in for
+   * up to JWT_ACCESS_TTL. For a password reset, that is the whole point of the
+   * exercise, so the round-trip is worth paying on every request.
    */
-  validate(payload: AccessTokenPayload): AuthenticatedUser {
+  async validate(payload: AccessTokenPayload): Promise<AuthenticatedUser> {
     if (!payload?.sub) {
       throw new UnauthorizedException('Malformed access token');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+      select: { sessionsValidFrom: true },
+    });
+
+    // Deleted mid-session. The token is still perfectly valid on its face,
+    // which is exactly why this has to be checked here.
+    if (!user) {
+      throw new UnauthorizedException('Account no longer exists');
+    }
+
+    if (isIssuedBefore(payload, user.sessionsValidFrom)) {
+      throw new UnauthorizedException('Session ended — sign in again');
     }
 
     return {
@@ -50,4 +76,27 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       roles: payload.roles ?? [],
     };
   }
+}
+
+/**
+ * Whether a token predates the account's session cut-off.
+ *
+ * `iat` is whole seconds, so it is compared against the cut-off floored to the
+ * same resolution. Without the floor, a token minted in the same second as the
+ * cut-off — which is precisely what happens when a password change issues a
+ * replacement session — would look older than it and be rejected immediately,
+ * signing the user out of the change they just made.
+ */
+function isIssuedBefore(
+  payload: AccessTokenPayload & { iat?: number },
+  cutoff: Date | null,
+): boolean {
+  if (!cutoff) return false;
+  if (typeof payload.iat !== 'number') {
+    // A token with no `iat` cannot be proven to postdate the cut-off, and a
+    // cut-off exists precisely because something went wrong. Fail closed.
+    return true;
+  }
+
+  return payload.iat < Math.floor(cutoff.getTime() / 1000);
 }
