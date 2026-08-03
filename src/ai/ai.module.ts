@@ -3,6 +3,7 @@ import { Module } from '@nestjs/common';
 import { AvailabilityModule } from '../availability/availability.module';
 import { BookingModule } from '../booking/booking.module';
 import { EventTypesModule } from '../event-types/event-types.module';
+import { MailModule } from '../mail/mail.module';
 import { ProfilesModule } from '../profiles/profiles.module';
 import { RolesDomainModule } from '../roles/roles-domain.module';
 import { SchedulesModule } from '../schedules/schedules.module';
@@ -33,6 +34,9 @@ import { TranscriptionService } from './transcription.service';
     SubscriptionsModule,
     WorkspacesModule,
     RolesDomainModule,
+    // For delivering post-event check-ins by email, and for the opt-out that
+    // gates them.
+    MailModule,
   ],
   controllers: [AiController],
   providers: [

@@ -4,6 +4,7 @@ import {
   Injectable,
 } from '@nestjs/common';
 
+import { BookingMailService } from '../booking/booking-mail.service';
 import { mutateOwned, requireFound } from '../common/ownership';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -31,7 +32,10 @@ function isUniqueViolation(error: unknown): boolean {
 
 @Injectable()
 export class EventTypesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly bookingMail: BookingMailService,
+  ) {}
 
   list(actorId: string) {
     return this.prisma.eventType.findMany({
@@ -129,7 +133,31 @@ export class EventTypesService {
     }
   }
 
+  /**
+   * Delete an event type, telling anyone who had booked it.
+   *
+   * `Booking` cascades off `EventType`, so this silently destroys confirmed
+   * future meetings. The invitees are not Laterr users and have no other way to
+   * find out — so they are emailed first, while the rows still exist.
+   */
   async remove(actorId: string, id: string) {
+    const upcoming = await this.prisma.booking.findMany({
+      where: {
+        eventTypeId: id,
+        // Ownership is enforced by the delete below; this read is scoped to the
+        // same owner so it cannot be used to probe someone else's bookings.
+        eventType: { ownerId: actorId },
+        status: { not: 'cancelled' },
+        startsAt: { gt: new Date() },
+      },
+      select: { id: true },
+    });
+
+    await this.bookingMail.sendCancelledBeforeRemoval(
+      upcoming.map((booking) => booking.id),
+      'The host removed this event type.',
+    );
+
     await mutateOwned(
       () =>
         this.prisma.eventType.deleteMany({ where: { id, ownerId: actorId } }),

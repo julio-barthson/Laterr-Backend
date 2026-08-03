@@ -5,6 +5,8 @@ import { mutateOwned, requireFound } from '../common/ownership';
 import { AuditService } from '../admin/audit.service';
 import { PlatformRoleService } from '../admin/platform-role.service';
 import { TokenService } from '../auth/token.service';
+import { BookingMailService } from '../booking/booking-mail.service';
+import { AccountMailService } from '../mail/account-mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type {
   CreateAnnouncementDto,
@@ -39,6 +41,8 @@ export class OwnerService {
     private readonly platformRoles: PlatformRoleService,
     private readonly tokens: TokenService,
     private readonly audit: AuditService,
+    private readonly accountMail: AccountMailService,
+    private readonly bookingMail: BookingMailService,
   ) {}
 
   async access(actorId: string) {
@@ -240,16 +244,28 @@ export class OwnerService {
   async forceSignOut(actorId: string, userId: string) {
     await this.platformRoles.assertOwner(actorId);
 
-    requireFound(
+    const target = requireFound(
       await this.prisma.user.findUnique({
         where: { id: userId },
-        select: { id: true },
+        select: { id: true, email: true },
       }),
       'User',
     );
 
     await this.tokens.revokeAllForUser(userId);
+
+    // Revoking refresh tokens alone does not end the session: the access token
+    // is a stateless JWT and stays valid until its own `exp`, so without this
+    // "force sign out" left the user working for up to JWT_ACCESS_TTL. The
+    // cut-off is what JwtStrategy checks on the very next request.
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { sessionsValidFrom: new Date() },
+    });
+
     await this.audit.record(actorId, 'user.force_signout', userId);
+
+    this.accountMail.sendSessionsEnded(target.email);
 
     return { ok: true };
   }
@@ -281,6 +297,25 @@ export class OwnerService {
     await this.audit.record(actorId, 'user.delete', userId, {
       email: target.email,
     });
+
+    // Everything cascades off the user row, so both notices have to be built
+    // while it still exists: the invitees whose meetings are about to vanish,
+    // and the account holder, whose address is about to.
+    const upcoming = await this.prisma.booking.findMany({
+      where: {
+        hostId: userId,
+        status: { not: 'cancelled' },
+        startsAt: { gt: new Date() },
+      },
+      select: { id: true },
+    });
+
+    await this.bookingMail.sendCancelledBeforeRemoval(
+      upcoming.map((booking) => booking.id),
+      'The host is no longer taking bookings on Laterr.',
+    );
+
+    this.accountMail.sendAccountDeleted(target.email);
 
     await this.prisma.user.delete({ where: { id: userId } });
 

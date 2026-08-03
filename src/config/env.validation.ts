@@ -269,6 +269,48 @@ export class EnvironmentVariables {
   @Max(10080)
   BOOKING_REMINDER_LEAD_MINUTES = 1440;
 
+  // --- Personal schedule reminders ------------------------------------------
+
+  /**
+   * How far ahead of a personal schedule its reminder goes out.
+   *
+   * Shorter than the booking default: a booking is an appointment with someone
+   * else and wants a day's warning, whereas "rent is due" or "flight at 6" is
+   * most useful the hour before.
+   */
+  @Type(() => Number)
+  @IsInt()
+  @Min(5)
+  @Max(10080)
+  SCHEDULE_REMINDER_LEAD_MINUTES = 60;
+
+  @Transform(({ value }) => value !== 'false' && value !== false)
+  @IsBoolean()
+  SCHEDULE_REMINDERS_ENABLED = true;
+
+  /**
+   * Emails the post-event AI check-in rather than leaving it in the app.
+   *
+   * Off by default, unlike everything else here. It is the only email whose
+   * body is model-generated, and turning it on should be a deliberate decision
+   * rather than something a deploy inherits.
+   */
+  @Transform(({ value }) => value === 'true' || value === true)
+  @IsBoolean()
+  CHECKIN_EMAILS_ENABLED = false;
+
+  /**
+   * How many days before a renewal charge the advance notice goes out.
+   *
+   * Seven is the usual figure, and comfortably inside the notice periods that
+   * UK and EU subscription rules expect for an auto-renewing plan.
+   */
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(60)
+  RENEWAL_REMINDER_LEAD_DAYS = 7;
+
   /**
    * Turns the reminder sweep off entirely. Set false on any instance that
    * should not run background jobs — a worker split, or a local machine you do

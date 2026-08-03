@@ -10,6 +10,7 @@ import { randomBytes } from 'node:crypto';
 
 import type { EnvironmentVariables } from '../config/env.validation';
 import type { AppRole } from '../generated/prisma/enums';
+import { AccountMailService } from '../mail/account-mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { AuthenticatedUser } from './auth.types';
 import type { RegisterDto } from './dto/register.dto';
@@ -53,6 +54,7 @@ export class AuthService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService<EnvironmentVariables, true>,
+    private readonly accountMail: AccountMailService,
   ) {}
 
   /**
@@ -197,6 +199,11 @@ export class AuthService {
         where: { id: byEmail.id },
         data: { googleId: identity.googleId, emailVerifiedAt: new Date() },
       });
+
+      // A second way into an existing account is exactly the kind of change its
+      // owner should hear about unprompted, even though the linking itself is
+      // safe — it only happens on an address Google has verified as theirs.
+      this.accountMail.sendGoogleLinked(byEmail.email, identity.email);
 
       return {
         id: byEmail.id,

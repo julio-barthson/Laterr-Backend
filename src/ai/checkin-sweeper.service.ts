@@ -3,6 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 
 import type { EnvironmentVariables } from '../config/env.validation';
+import { MailService } from '../mail/mail.service';
+import { checkInEmail } from '../mail/templates/outreach';
+import { UnsubscribeService } from '../mail/unsubscribe.service';
+import { PrismaService } from '../prisma/prisma.service';
 import { FollowupsService } from '../schedules/followups.service';
 import { AiService } from './ai.service';
 
@@ -25,10 +29,17 @@ export class CheckInSweeperService {
     private readonly config: ConfigService<EnvironmentVariables, true>,
     private readonly followups: FollowupsService,
     private readonly ai: AiService,
+    private readonly prisma: PrismaService,
+    private readonly mail: MailService,
+    private readonly unsubscribe: UnsubscribeService,
   ) {}
 
   private get enabled(): boolean {
     return this.config.get('FOLLOWUPS_ENABLED', { infer: true });
+  }
+
+  private get emailEnabled(): boolean {
+    return this.config.get('CHECKIN_EMAILS_ENABLED', { infer: true });
   }
 
   private get maxAgeMinutes(): number {
@@ -88,6 +99,16 @@ export class CheckInSweeperService {
           quickReplies: drafted.quick_replies,
         });
 
+        // The in-app row is the record; the email is delivery. Emailing is
+        // best-effort and never fails the draft — the check-in still exists in
+        // Laterr whether or not the message left the building.
+        await this.emailCheckIn(
+          schedule.userId,
+          schedule.id,
+          schedule.title,
+          drafted.message,
+        );
+
         sent += 1;
       } catch (error) {
         // One user being over their AI budget, or one malformed draft, must not
@@ -103,5 +124,58 @@ export class CheckInSweeperService {
     }
 
     return sent;
+  }
+
+  /**
+   * Deliver a drafted check-in by email.
+   *
+   * Unprompted outreach, so it is gated three ways: the deployment must have
+   * opted in, the user must not have opted out, and the message carries a
+   * one-click unsubscribe. The product promises Laterr "reaches out
+   * unprompted" — this is what makes that true for someone who is not sitting
+   * in the app, and the gates are what keep it from becoming spam.
+   */
+  private async emailCheckIn(
+    userId: string,
+    scheduleId: string,
+    scheduleTitle: string,
+    message: string,
+  ): Promise<void> {
+    if (!this.emailEnabled) return;
+
+    try {
+      if (!(await this.unsubscribe.allowsOutreach(userId))) return;
+
+      const user = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          email: true,
+          profile: { select: { displayName: true } },
+        },
+      });
+
+      if (!user) return;
+
+      const frontend = this.config
+        .get('FRONTEND_URL', { infer: true })
+        .replace(/\/$/, '');
+
+      await this.mail.send({
+        to: user.email,
+        toName: user.profile?.displayName ?? undefined,
+        retry: true,
+        unsubscribeUrl: this.unsubscribe.url(userId),
+        ...checkInEmail({
+          message,
+          scheduleTitle,
+          replyUrl: `${frontend}/schedules/${scheduleId}`,
+          unsubscribeUrl: this.unsubscribe.url(userId),
+          supportEmail: this.mail.supportEmail,
+        }),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Could not email check-in for ${scheduleId}: ${detail}`);
+    }
   }
 }

@@ -51,14 +51,26 @@ function makeService(options: { seenEventIds?: string[] } = {}) {
   const config = { get: jest.fn(() => 'http://localhost:3000') };
   const adapter = { configured: true, cancelAtPeriodEnd: jest.fn() };
 
+  // Email is a side effect of these transitions, not part of what they assert.
+  // A stub keeps the existing cases focused on the state machine; the sends
+  // themselves are covered by their own spec.
+  const billingMail = {
+    sendActivated: jest.fn().mockResolvedValue(undefined),
+    sendPaymentFailed: jest.fn().mockResolvedValue(undefined),
+    sendCancelled: jest.fn().mockResolvedValue(undefined),
+    sendExpired: jest.fn().mockResolvedValue(undefined),
+    sendRenewalReminder: jest.fn().mockResolvedValue(true),
+  };
+
   const service = new BillingService(
     prisma as never,
     config as never,
     adapter as never,
     adapter as never,
+    billingMail as never,
   );
 
-  return { service, prisma, upserts, updates };
+  return { service, prisma, upserts, updates, billingMail };
 }
 
 function event(overrides: Partial<BillingEvent> = {}): BillingEvent {
@@ -259,5 +271,121 @@ describe('cancelOwn', () => {
 
     await expect(service.cancelOwn(USER)).resolves.toEqual({ ok: true });
     expect(updates).toHaveLength(0);
+  });
+});
+
+/**
+ * Both processors re-send the same event kind for routine updates, so the
+ * emails have to key off a state transition rather than the event arriving.
+ * Getting this wrong is not a cosmetic bug: it mails a customer four or five
+ * times about one expired card.
+ */
+describe('billing emails fire on transitions, not on every webhook', () => {
+  it('confirms a first subscription', async () => {
+    const { service, billingMail } = makeService();
+
+    await service.handleEvent(BillingProvider.stripe, event());
+
+    expect(billingMail.sendActivated).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays quiet when an active subscription is merely updated', async () => {
+    const { service, prisma, billingMail } = makeService();
+
+    // Already active on the same plan — a renewal pushing renewsAt forward
+    // arrives as this exact event kind.
+    prisma.subscription.findUnique = jest
+      .fn()
+      .mockResolvedValue({ plan: 'individual', status: 'active' });
+
+    await service.handleEvent(BillingProvider.stripe, event());
+
+    expect(billingMail.sendActivated).not.toHaveBeenCalled();
+  });
+
+  it('confirms again when the plan actually changes', async () => {
+    const { service, prisma, billingMail } = makeService();
+
+    prisma.subscription.findUnique = jest
+      .fn()
+      .mockResolvedValue({ plan: 'individual', status: 'active' });
+
+    await service.handleEvent(
+      BillingProvider.stripe,
+      event({ plan: 'business' }),
+    );
+
+    expect(billingMail.sendActivated).toHaveBeenCalledTimes(1);
+  });
+
+  it('confirms again when reactivating from past_due', async () => {
+    const { service, prisma, billingMail } = makeService();
+
+    prisma.subscription.findUnique = jest
+      .fn()
+      .mockResolvedValue({ plan: 'individual', status: 'past_due' });
+
+    await service.handleEvent(BillingProvider.stripe, event());
+
+    expect(billingMail.sendActivated).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends one payment-failure notice however many retries fire', async () => {
+    const { service, prisma, billingMail } = makeService();
+
+    prisma.subscription.findUnique = jest.fn().mockResolvedValue({
+      plan: 'individual',
+    });
+
+    // First failure: the row was not past_due, so the guarded update matches.
+    prisma.subscription.updateMany = jest
+      .fn()
+      .mockResolvedValue({ count: 1 }) as never;
+
+    await service.handleEvent(
+      BillingProvider.stripe,
+      event({ externalId: 'evt_fail_1', kind: 'payment_failed' }),
+    );
+
+    // Every retry after that: already past_due, so nothing matches.
+    prisma.subscription.updateMany = jest
+      .fn()
+      .mockResolvedValue({ count: 0 }) as never;
+
+    for (const id of ['evt_fail_2', 'evt_fail_3', 'evt_fail_4']) {
+      await service.handleEvent(
+        BillingProvider.stripe,
+        event({ externalId: id, kind: 'payment_failed' }),
+      );
+    }
+
+    expect(billingMail.sendPaymentFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('acknowledges a cancellation once', async () => {
+    const { service, prisma, billingMail } = makeService();
+
+    prisma.subscription.findUnique = jest
+      .fn()
+      .mockResolvedValue({ plan: 'business', renewsAt: new Date() });
+    prisma.subscription.updateMany = jest
+      .fn()
+      .mockResolvedValue({ count: 1 }) as never;
+
+    await service.handleEvent(
+      BillingProvider.stripe,
+      event({ externalId: 'evt_cancel_1', kind: 'subscription_cancelled' }),
+    );
+
+    prisma.subscription.updateMany = jest
+      .fn()
+      .mockResolvedValue({ count: 0 }) as never;
+
+    await service.handleEvent(
+      BillingProvider.stripe,
+      event({ externalId: 'evt_cancel_2', kind: 'subscription_cancelled' }),
+    );
+
+    expect(billingMail.sendCancelled).toHaveBeenCalledTimes(1);
   });
 });

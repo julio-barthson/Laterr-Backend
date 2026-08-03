@@ -12,10 +12,20 @@ function makeSweeper(
   const prisma = { subscription: { findMany, updateMany } };
   const config = { get: jest.fn(() => enabled) };
 
+  const billingMail = {
+    sendExpired: jest.fn().mockResolvedValue(undefined),
+    sendRenewalReminder: jest.fn().mockResolvedValue(true),
+  };
+
   return {
-    sweeper: new SubscriptionSweeperService(prisma as never, config as never),
+    sweeper: new SubscriptionSweeperService(
+      prisma as never,
+      config as never,
+      billingMail as never,
+    ),
     findMany,
     updateMany,
+    billingMail,
   };
 }
 

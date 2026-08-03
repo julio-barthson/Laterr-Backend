@@ -359,6 +359,14 @@ model Profile {
   timezone    String?     @default("UTC")
   /// Never exposed in any public projection — see docs/authorization-matrix.md.
   phone       String?
+  /// Opts out of *unprompted* outreach only: post-event check-ins and personal
+  /// schedule reminders, which Laterr sends without being asked.
+  ///
+  /// It deliberately does not silence transactional mail. A booking
+  /// confirmation, a password reset or a payment failure is the answer to
+  /// something the person just did, and suppressing those would break the
+  /// product rather than respect a preference. See MailService.send.
+  outreachOptOut Boolean  @default(false) @map("outreach_opt_out")
   createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -435,6 +443,10 @@ model Schedule {
   /// Claim marker for the post-event check-in sweep. Set the moment a follow-up
   /// is claimed, so two instances sweeping at once cannot both draft one.
   followupSentAt DateTime?     @map("followup_sent_at") @db.Timestamptz(6)
+  /// Claim marker for the *pre*-event reminder, mirroring Booking.reminderSentAt.
+  /// Separate from followupSentAt because the two fire either side of the event
+  /// and one column cannot record two independent sends.
+  reminderSentAt DateTime?     @map("reminder_sent_at") @db.Timestamptz(6)
   createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -444,6 +456,9 @@ model Schedule {
   @@index([userId, startsAt(sort: Desc)], map: "schedules_user_starts_idx")
   /// Drives the sweep's candidate query: unclaimed rows, newest ending first.
   @@index([followupSentAt, endsAt], map: "schedules_followup_sweep_idx")
+  /// Mirrors the follow-up sweep index for the reminder sweep, which filters on
+  /// the same two shapes: unclaimed, and starting inside the lead window.
+  @@index([reminderSentAt, startsAt], map: "schedules_reminder_sweep_idx")
   @@map("schedules")
 }
 

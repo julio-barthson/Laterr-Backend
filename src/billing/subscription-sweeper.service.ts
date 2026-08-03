@@ -5,6 +5,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import type { EnvironmentVariables } from '../config/env.validation';
 import { PlanTier, SubStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
+import { BillingMailService } from './billing-mail.service';
 import { seatsFor } from './plans';
 
 /**
@@ -25,10 +26,15 @@ export class SubscriptionSweeperService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService<EnvironmentVariables, true>,
+    private readonly billingMail: BillingMailService,
   ) {}
 
   private get enabled(): boolean {
     return this.config.get('SUBSCRIPTION_SWEEP_ENABLED', { infer: true });
+  }
+
+  private get reminderLeadDays(): number {
+    return this.config.get('RENEWAL_REMINDER_LEAD_DAYS', { infer: true });
   }
 
   @Cron(CronExpression.EVERY_HOUR, { name: 'subscription-expiry' })
@@ -40,6 +46,14 @@ export class SubscriptionSweeperService {
 
       if (expired > 0) {
         this.logger.log(`Expired ${expired} cancelled subscription(s)`);
+      }
+
+      // After expiry, so a subscription ending this hour is not also told it is
+      // about to renew.
+      const reminded = await this.sendRenewalReminders();
+
+      if (reminded > 0) {
+        this.logger.log(`Sent ${reminded} renewal reminder(s)`);
       }
     } catch (error) {
       // A throw out of a cron handler is an unhandled rejection, and the next
@@ -104,6 +118,64 @@ export class SubscriptionSweeperService {
       );
     }
 
+    // Named against the plan they *had*, read before the update overwrote it.
+    for (const subscription of affected) {
+      await this.billingMail.sendExpired(
+        subscription.userId,
+        subscription.plan,
+      );
+    }
+
     return count;
+  }
+
+  /**
+   * Advance notice before a renewal charge.
+   *
+   * Idempotent without a marker column: the window is anchored to `renewsAt`,
+   * which the renewal itself moves forward. Once a subscription renews its new
+   * `renewsAt` is a year or a month out, so it cannot fall back into the same
+   * window and be reminded twice.
+   *
+   * The one-hour width matches the sweep interval exactly — narrower and a
+   * subscription could fall between two runs and be missed, wider and it would
+   * be caught by two consecutive runs and mailed twice.
+   */
+  async sendRenewalReminders(now = new Date()): Promise<number> {
+    const leadDays = this.reminderLeadDays;
+    const windowStart = new Date(
+      now.getTime() + leadDays * 24 * 60 * 60 * 1000,
+    );
+    const windowEnd = new Date(windowStart.getTime() + 60 * 60 * 1000);
+
+    const due = await this.prisma.subscription.findMany({
+      where: {
+        status: SubStatus.active,
+        // A subscription already set to cancel is not renewing, and telling
+        // someone who cancelled that they are about to be charged is alarming
+        // and wrong.
+        cancelAtPeriodEnd: false,
+        plan: { not: PlanTier.trial },
+        renewsAt: { gte: windowStart, lt: windowEnd },
+      },
+      select: { userId: true, plan: true, renewsAt: true },
+      take: 200,
+    });
+
+    let sent = 0;
+
+    for (const subscription of due) {
+      if (!subscription.renewsAt) continue;
+
+      const delivered = await this.billingMail.sendRenewalReminder(
+        subscription.userId,
+        subscription.plan,
+        subscription.renewsAt,
+      );
+
+      if (delivered) sent += 1;
+    }
+
+    return sent;
   }
 }

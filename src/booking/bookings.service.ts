@@ -110,6 +110,13 @@ export class BookingsService {
   }
 
   async setMeetingUrl(actorId: string, id: string, meetingUrl: string | null) {
+    // Read first so the email can tell a first link from a replacement, and so
+    // a no-op save does not mail anyone.
+    const before = await this.prisma.booking.findFirst({
+      where: { id, hostId: actorId },
+      select: { meetingUrl: true },
+    });
+
     await mutateOwned(
       () =>
         this.prisma.booking.updateMany({
@@ -118,6 +125,12 @@ export class BookingsService {
         }),
       'Booking',
     );
+
+    // Only when there is now a link and it actually changed. Clearing one is
+    // not worth an email — there is nothing for the invitee to do about it.
+    if (meetingUrl && before?.meetingUrl !== meetingUrl) {
+      await this.bookingMail.sendMeetingLink(id, Boolean(before?.meetingUrl));
+    }
 
     return this.findOne(actorId, id);
   }

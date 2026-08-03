@@ -28,6 +28,8 @@ export interface MailjetMessage {
   TextPart: string;
   HTMLPart: string;
   Attachments?: MailjetAttachment[];
+  /** Arbitrary RFC 5322 headers. Used for List-Unsubscribe. */
+  Headers?: Record<string, string>;
   /**
    * Groups sends in the Mailjet dashboard. Useful when diagnosing "did the
    * reset email go out?" without trawling every message in the account.
@@ -78,6 +80,16 @@ export interface SendEmailInput extends RenderedEmail {
    */
   replyTo?: string;
   attachments?: EmailAttachment[];
+  /**
+   * Adds List-Unsubscribe headers so Gmail and Outlook show their own
+   * unsubscribe control next to the sender.
+   *
+   * Set on unprompted outreach only. Putting it on a booking confirmation would
+   * offer to switch off mail the recipient cannot do without, and Gmail treats
+   * a header it considers inappropriate for transactional mail as a negative
+   * reputation signal rather than a courtesy.
+   */
+  unsubscribeUrl?: string;
   /**
    * Whether a failed send should be retried.
    *

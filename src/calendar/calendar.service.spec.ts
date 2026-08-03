@@ -15,6 +15,8 @@ const ENV: Record<string, unknown> = {
   GOOGLE_CALENDAR_CALLBACK_URL:
     'http://localhost:8000/api/calendar/google/callback',
   JWT_ACCESS_SECRET: 'access-secret',
+  // Used to build the reconnect link in the disconnection warning.
+  FRONTEND_URL: 'http://localhost:3000',
 };
 
 /**
@@ -58,6 +60,22 @@ function makeService(
           return Promise.resolve({ id: where.id });
         },
       ),
+      // recordError writes the first failure through updateMany, scoped to
+      // `syncError: null`, so the update itself detects the healthy -> broken
+      // transition and only that transition emails the host. Captured into the
+      // same list as `update`, since both are the same observable write.
+      updateMany: jest.fn(
+        ({
+          where,
+          data,
+        }: {
+          where: { id: string };
+          data: Record<string, unknown>;
+        }) => {
+          updates.push({ id: where.id, data });
+          return Promise.resolve({ count: 1 });
+        },
+      ),
       upsert: jest
         .fn()
         .mockResolvedValue({ id: 'conn-1', accountEmail: 'a@b.com' }),
@@ -92,14 +110,22 @@ function makeService(
       .mockReturnValue({ sub: USER, purpose: 'calendar-connect' }),
   };
 
+  // Resolves rather than rejects, matching MailService: a send failure must
+  // never surface as an error on the public booking page that triggered it.
+  const mail = {
+    send: jest.fn().mockResolvedValue(true),
+    supportEmail: 'support@example.test',
+  };
+
   const service = new CalendarService(
     prisma as never,
     config as never,
     google as never,
     jwt as never,
+    mail as never,
   );
 
-  return { service, prisma, google, jwt, updates };
+  return { service, prisma, google, jwt, updates, mail };
 }
 
 /** A stored connection whose access token is still valid. */
@@ -112,10 +138,17 @@ function connection(overrides: Record<string, unknown> = {}) {
   return {
     id: 'conn-1',
     provider: 'google',
+    accountEmail: 'host@example.test',
     accessToken: encrypt('live-access-token'),
     refreshToken: encrypt('the-refresh-token'),
     expiresAt: new Date(Date.now() + 3_600_000),
     calendarIds: [],
+    // Read back by notifyDisconnected to address the warning. Prisma returns
+    // the relation because the select asks for it; the fixture has to as well.
+    user: {
+      email: 'host@example.test',
+      profile: { displayName: 'Ada Lovelace' },
+    },
     scopes: [
       'https://www.googleapis.com/auth/calendar.readonly',
       'https://www.googleapis.com/auth/calendar.events',
@@ -370,6 +403,53 @@ describe('CalendarService — failure handling', () => {
     expect(updates.some((u) => u.data.syncError === 'credential revoked')).toBe(
       true,
     );
+  });
+
+  it('warns the host the first time a connection breaks', async () => {
+    // Busy lookups fail open, so a revoked token silently stops protecting the
+    // host and their booking page starts offering times they are not free.
+    // This email is the only signal they get.
+    const { service, mail } = makeService({
+      connections: [connection()],
+      google: {
+        fetchBusy: jest
+          .fn()
+          .mockRejectedValue(new CalendarAuthError('credential revoked')),
+      },
+    });
+
+    await service.busyForHost(USER, FROM, TO);
+
+    expect(mail.send).toHaveBeenCalledTimes(1);
+
+    const sent = (mail.send.mock.calls as unknown[][])[0][0] as {
+      campaign: string;
+    };
+    expect(sent.campaign).toBe('calendar-disconnected');
+  });
+
+  it('does not warn again while the connection stays broken', async () => {
+    // busyForHost runs on every view of a public booking page. Without the
+    // transition guard, one broken connection would email the host once per
+    // visitor for as long as it stayed broken.
+    const { service, prisma, mail } = makeService({
+      connections: [connection()],
+      google: {
+        fetchBusy: jest
+          .fn()
+          .mockRejectedValue(new CalendarAuthError('credential revoked')),
+      },
+    });
+
+    // Already flagged: the guarded update matches nothing.
+    prisma.calendarConnection.updateMany = jest
+      .fn()
+      .mockResolvedValue({ count: 0 }) as never;
+
+    await service.busyForHost(USER, FROM, TO);
+    await service.busyForHost(USER, FROM, TO);
+
+    expect(mail.send).not.toHaveBeenCalled();
   });
 
   it('still returns busy time from a healthy connection when another fails', async () => {

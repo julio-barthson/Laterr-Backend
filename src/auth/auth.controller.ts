@@ -149,6 +149,11 @@ export class AuthController {
     @Res({ passthrough: true }) response: Response,
   ) {
     const user = await this.auth.validateCredentials(dto.email, dto.password);
+
+    // Before issuing, so the session being judged is not already part of the
+    // history it is compared against.
+    await this.credentials.notifyIfNewDevice(user.id, this.contextOf(request));
+
     const issued = await this.tokens.issue(user, this.contextOf(request));
 
     this.setAuthCookies(response, issued);
@@ -353,6 +358,9 @@ export class AuthController {
     }
 
     const user = await this.auth.findOrCreateGoogleUser(identity);
+
+    await this.credentials.notifyIfNewDevice(user.id, this.contextOf(request));
+
     const issued = await this.tokens.issue(user, this.contextOf(request));
 
     this.setAuthCookies(response, issued);

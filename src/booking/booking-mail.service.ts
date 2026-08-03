@@ -12,6 +12,7 @@ import {
   bookingRescheduledEmail,
   type BookingEmailContext,
 } from '../mail/templates/booking';
+import { meetingLinkEmail } from '../mail/templates/calendar';
 import {
   bookingRequestDecidedEmail,
   bookingRequestReceivedEmail,
@@ -235,6 +236,55 @@ export class BookingMailService {
   }
 
   /** Cancellation, to whichever party did not perform it — and to the one who did. */
+  /**
+   * Tell invitees their upcoming meetings are off, ahead of a cascade delete.
+   *
+   * Deleting an event type or a user cascade-deletes every booking hanging off
+   * it, including confirmed future ones. Without this the invitee — who is not
+   * a Laterr user, took no action, and gets no other signal — simply turns up.
+   *
+   * Everything is loaded and rendered *before* the caller deletes, because the
+   * rows these messages describe are about to stop existing. The sends
+   * themselves are detached, so they cannot hold up the deletion.
+   */
+  async sendCancelledBeforeRemoval(
+    bookingIds: string[],
+    reason: string,
+  ): Promise<void> {
+    if (bookingIds.length === 0) return;
+
+    const bookings = await this.prisma.booking.findMany({
+      where: { id: { in: bookingIds } },
+      select: BOOKING_SELECT,
+    });
+
+    for (const booking of bookings) {
+      const context = this.contextFor(booking, 'invitee');
+
+      this.dispatch(
+        this.mail.send({
+          to: booking.inviteeEmail,
+          toName: booking.inviteeName,
+          retry: true,
+          // A CANCEL invite so the entry leaves their calendar too. Without it
+          // the meeting stays on the calendar of someone nobody can contact.
+          attachments: this.invite(booking, context, 'CANCEL'),
+          ...bookingCancelledEmail(
+            {
+              ...context,
+              cancelledBy: 'host',
+              reason,
+              // No rebook link: the event type or the host is being removed, so
+              // the page it would point at is about to 404.
+            },
+            'invitee',
+          ),
+        }),
+        'cancellation ahead of removal',
+      );
+    }
+  }
+
   async sendBookingCancelled(
     bookingId: string,
     cancelledBy: 'host' | 'invitee',
@@ -344,6 +394,47 @@ export class BookingMailService {
         `reschedule to ${recipient}`,
       );
     }
+  }
+
+  /**
+   * Send the invitee the joining link, once the host has one.
+   *
+   * The confirmation frequently goes out before a link exists — the host
+   * creates the meeting afterwards — so without this the invitee holds a
+   * booking they cannot join.
+   */
+  async sendMeetingLink(bookingId: string, changed: boolean): Promise<void> {
+    const booking = await this.load(bookingId);
+
+    if (!booking?.meetingUrl) return;
+
+    // A cancelled meeting needs no joining link, and a past one is noise.
+    if (booking.status === 'cancelled' || booking.startsAt <= new Date())
+      return;
+
+    const context = this.contextFor(booking, 'invitee');
+
+    this.dispatch(
+      this.mail.send({
+        to: booking.inviteeEmail,
+        toName: booking.inviteeName,
+        replyTo: booking.host.email,
+        retry: true,
+        // An updated invite carries the new link onto their calendar too, so
+        // the entry they will actually click at the time is correct.
+        attachments: this.invite(booking, context, 'REQUEST'),
+        ...meetingLinkEmail({
+          eventName: booking.eventType.name,
+          hostName: context.host.name,
+          when: formatMoment(booking.startsAt, booking.inviteeTimezone),
+          meetingUrl: booking.meetingUrl,
+          manageUrl: context.manageUrl,
+          changed,
+          supportEmail: this.mail.supportEmail,
+        }),
+      }),
+      'meeting link to invitee',
+    );
   }
 
   // --- Booking requests ----------------------------------------------------

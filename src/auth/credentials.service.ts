@@ -15,8 +15,10 @@ import {
   passwordChangedEmail,
   passwordResetEmail,
 } from '../mail/templates';
+import { AccountMailService } from '../mail/account-mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ARGON2_OPTIONS } from './auth.service';
+import { describeDevice, deviceKey } from './device';
 import type { AuthenticatedUser } from './auth.types';
 import { TokenService } from './token.service';
 
@@ -42,6 +44,7 @@ export class CredentialsService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService<EnvironmentVariables, true>,
     private readonly mail: MailService,
+    private readonly accountMail: AccountMailService,
     private readonly tokens: TokenService,
   ) {}
 
@@ -335,6 +338,55 @@ export class CredentialsService {
         }),
       }),
       'password changed notice',
+    );
+  }
+
+  // --- Sign-in notices -----------------------------------------------------
+
+  /**
+   * Warn about a sign-in from a device we have not seen before.
+   *
+   * "Seen before" is answered from `RefreshToken`, which already records the
+   * user agent and IP of every session — so this needs no device table and no
+   * fingerprinting. It must be called *before* the new token is issued, or the
+   * session being judged is already in the history it is compared against.
+   *
+   * A user's very first session is never announced: telling someone their brand
+   * new account was signed in to, in the same breath as creating it, is noise.
+   */
+  async notifyIfNewDevice(
+    userId: string,
+    context: { userAgent?: string; ipAddress?: string },
+  ): Promise<void> {
+    const key = deviceKey(context.userAgent);
+
+    const previous = await this.prisma.refreshToken.findMany({
+      where: { userId },
+      select: { userAgent: true },
+      orderBy: { createdAt: 'desc' },
+      // Enough to cover the devices anyone actually uses, without scanning the
+      // whole history of a long-lived account on every sign-in.
+      take: 50,
+    });
+
+    if (previous.length === 0) return;
+
+    const seen = previous.some((token) => deviceKey(token.userAgent) === key);
+
+    if (seen) return;
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true },
+    });
+
+    if (!user) return;
+
+    this.accountMail.sendNewSignIn(
+      user.email,
+      describeDevice(context.userAgent),
+      context.ipAddress,
+      new Date(),
     );
   }
 

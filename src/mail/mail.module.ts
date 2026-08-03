@@ -5,7 +5,10 @@ import {
   isMailjetConfigured,
   type EnvironmentVariables,
 } from '../config/env.validation';
+import { AccountMailService } from './account-mail.service';
 import { MailService } from './mail.service';
+import { UnsubscribeController } from './unsubscribe.controller';
+import { UnsubscribeService } from './unsubscribe.service';
 
 /**
  * Transactional email.
@@ -18,8 +21,9 @@ import { MailService } from './mail.service';
  */
 @Module({
   imports: [ConfigModule],
-  providers: [MailService],
-  exports: [MailService],
+  controllers: [UnsubscribeController],
+  providers: [MailService, UnsubscribeService, AccountMailService],
+  exports: [MailService, UnsubscribeService, AccountMailService],
 })
 export class MailModule {
   constructor(config: ConfigService<EnvironmentVariables, true>) {

@@ -9,6 +9,8 @@ import { JwtService } from '@nestjs/jwt';
 
 import { mutateOwned } from '../common/ownership';
 import { CalendarProvider } from '../generated/prisma/enums';
+import { MailService } from '../mail/mail.service';
+import { calendarDisconnectedEmail } from '../mail/templates/calendar';
 import { PrismaService } from '../prisma/prisma.service';
 import type { EnvironmentVariables } from '../config/env.validation';
 import {
@@ -52,6 +54,7 @@ export class CalendarService {
     private readonly config: ConfigService<EnvironmentVariables, true>,
     private readonly google: GoogleCalendarProvider,
     private readonly jwt: JwtService,
+    private readonly mail: MailService,
   ) {
     const raw = this.config.get('TOKEN_ENCRYPTION_KEY', { infer: true });
 
@@ -533,12 +536,77 @@ export class CalendarService {
 
   private async recordError(id: string, message: string): Promise<void> {
     try {
-      await this.prisma.calendarConnection.update({
-        where: { id },
-        data: { syncError: message.slice(0, 500) },
+      const detail = message.slice(0, 500);
+
+      // Scoped to a connection that was healthy, so the update itself is the
+      // transition test. `busyForHost` runs on every view of a public booking
+      // page, so an unguarded send would email the host once per visitor for
+      // as long as the connection stayed broken.
+      const { count } = await this.prisma.calendarConnection.updateMany({
+        where: { id, syncError: null },
+        data: { syncError: detail },
       });
+
+      if (count === 0) {
+        // Already known-broken. Keep the latest detail for the settings page,
+        // but say nothing — they have been told.
+        await this.prisma.calendarConnection.update({
+          where: { id },
+          data: { syncError: detail },
+        });
+        return;
+      }
+
+      await this.notifyDisconnected(id);
     } catch {
       // Recording the failure is best-effort — never let it mask the original.
     }
+  }
+
+  /**
+   * Warn the host that their booking page is no longer protected.
+   *
+   * Detached and swallowed: this runs inside a free/busy lookup serving a
+   * public booking page, and a mail failure must not turn that page into an
+   * error for a visitor who has nothing to do with it.
+   */
+  private async notifyDisconnected(connectionId: string): Promise<void> {
+    const connection = await this.prisma.calendarConnection.findUnique({
+      where: { id: connectionId },
+      select: {
+        accountEmail: true,
+        provider: true,
+        user: {
+          select: {
+            email: true,
+            profile: { select: { displayName: true } },
+          },
+        },
+      },
+    });
+
+    if (!connection) return;
+
+    const frontend = this.config
+      .get('FRONTEND_URL', { infer: true })
+      .replace(/\/$/, '');
+
+    void this.mail
+      .send({
+        to: connection.user.email,
+        toName: connection.user.profile?.displayName ?? undefined,
+        retry: true,
+        ...calendarDisconnectedEmail({
+          accountEmail: connection.accountEmail,
+          provider:
+            connection.provider === 'google' ? 'Google' : connection.provider,
+          settingsUrl: `${frontend}/settings`,
+          supportEmail: this.mail.supportEmail,
+        }),
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.logger.error(`Failed to warn host of calendar failure: ${detail}`);
+      });
   }
 }

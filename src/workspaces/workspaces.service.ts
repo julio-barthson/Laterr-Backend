@@ -13,6 +13,11 @@ import type { EnvironmentVariables } from '../config/env.validation';
 import { WorkspaceRole } from '../generated/prisma/enums';
 import { MailService } from '../mail/mail.service';
 import { workspaceInviteEmail } from '../mail/templates/notifications';
+import {
+  inviteAcceptedEmail,
+  memberRemovedEmail,
+  memberRoleChangedEmail,
+} from '../mail/templates/workspace';
 import { mutateOwned, requireFound } from '../common/ownership';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -416,7 +421,59 @@ export class WorkspacesService {
       });
     });
 
+    this.notifyInviter(invite.id, actorId);
+
     return { workspaceId: invite.workspaceId };
+  }
+
+  /** Close the loop for whoever sent the invite. Detached and best-effort. */
+  private notifyInviter(inviteId: string, memberId: string): void {
+    void (async () => {
+      const [invite, member] = await Promise.all([
+        this.prisma.workspaceInvite.findUnique({
+          where: { id: inviteId },
+          select: {
+            workspaceId: true,
+            workspace: { select: { name: true } },
+            invitedBy: {
+              select: {
+                email: true,
+                profile: { select: { displayName: true } },
+              },
+            },
+          },
+        }),
+        this.prisma.user.findUnique({
+          where: { id: memberId },
+          select: {
+            email: true,
+            profile: { select: { displayName: true } },
+          },
+        }),
+      ]);
+
+      if (!invite || !member) return;
+
+      const frontend = this.config
+        .get('FRONTEND_URL', { infer: true })
+        .replace(/\/$/, '');
+
+      await this.mail.send({
+        to: invite.invitedBy.email,
+        toName: invite.invitedBy.profile?.displayName ?? undefined,
+        retry: true,
+        ...inviteAcceptedEmail({
+          workspaceName: invite.workspace.name,
+          memberName: member.profile?.displayName ?? member.email,
+          memberEmail: member.email,
+          workspaceUrl: `${frontend}/workspaces/${invite.workspaceId}`,
+          supportEmail: this.mail.supportEmail,
+        }),
+      });
+    })().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error(`Failed to notify inviter: ${message}`);
+    });
   }
 
   /**
@@ -460,11 +517,18 @@ export class WorkspacesService {
       }
     }
 
-    return this.prisma.workspaceMember.update({
+    const updated = await this.prisma.workspaceMember.update({
       where: { id: member.id },
       data: { role: dto.role },
       select: { id: true, userId: true, role: true },
     });
+
+    this.notifyMember(member.userId, context.workspaceId, {
+      kind: 'role-changed',
+      role: dto.role,
+    });
+
+    return updated;
   }
 
   /** Owners and admins may remove anyone except the workspace owner. */
@@ -488,6 +552,66 @@ export class WorkspacesService {
     }
 
     await this.prisma.workspaceMember.delete({ where: { id: member.id } });
+
+    this.notifyMember(member.userId, context.workspaceId, { kind: 'removed' });
+  }
+
+  /**
+   * Tell a member their standing in a workspace changed.
+   *
+   * Detached, and reads the workspace name afterwards rather than requiring the
+   * caller to pass it: the membership write is what matters, and neither the
+   * name lookup nor the send should be able to fail it.
+   */
+  private notifyMember(
+    userId: string,
+    workspaceId: string,
+    change: { kind: 'removed' } | { kind: 'role-changed'; role: WorkspaceRole },
+  ): void {
+    void (async () => {
+      const [user, workspace] = await Promise.all([
+        this.prisma.user.findUnique({
+          where: { id: userId },
+          select: {
+            email: true,
+            profile: { select: { displayName: true } },
+          },
+        }),
+        this.prisma.workspace.findUnique({
+          where: { id: workspaceId },
+          select: { name: true },
+        }),
+      ]);
+
+      if (!user || !workspace) return;
+
+      const frontend = this.config
+        .get('FRONTEND_URL', { infer: true })
+        .replace(/\/$/, '');
+
+      const rendered =
+        change.kind === 'removed'
+          ? memberRemovedEmail({
+              workspaceName: workspace.name,
+              supportEmail: this.mail.supportEmail,
+            })
+          : memberRoleChangedEmail({
+              workspaceName: workspace.name,
+              role: change.role,
+              workspaceUrl: `${frontend}/workspaces/${workspaceId}`,
+              supportEmail: this.mail.supportEmail,
+            });
+
+      await this.mail.send({
+        to: user.email,
+        toName: user.profile?.displayName ?? undefined,
+        retry: true,
+        ...rendered,
+      });
+    })().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error(`Failed to notify workspace member: ${message}`);
+    });
   }
 
   /**

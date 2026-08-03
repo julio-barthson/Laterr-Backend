@@ -117,6 +117,18 @@ export class MailService {
           Subject: input.subject,
           TextPart: input.text,
           HTMLPart: input.html,
+          // One-click unsubscribe. Both headers are required together: without
+          // List-Unsubscribe-Post the client shows a mailto/link instead of a
+          // native button, which is the thing that stops people reaching for
+          // "report spam" to achieve the same end.
+          ...(input.unsubscribeUrl
+            ? {
+                Headers: {
+                  'List-Unsubscribe': `<${input.unsubscribeUrl}>`,
+                  'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+                },
+              }
+            : {}),
           ...(input.attachments?.length
             ? {
                 Attachments: input.attachments.map((attachment) => ({

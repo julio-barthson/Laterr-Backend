@@ -13,6 +13,7 @@ import {
   SubStatus,
 } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
+import { BillingMailService } from './billing-mail.service';
 import type { BillingEvent, BillingProviderAdapter } from './billing-provider';
 import { PaystackProvider } from './paystack.provider';
 import {
@@ -34,6 +35,7 @@ export class BillingService {
     private readonly config: ConfigService<EnvironmentVariables, true>,
     private readonly stripe: StripeProvider,
     private readonly paystack: PaystackProvider,
+    private readonly billingMail: BillingMailService,
   ) {}
 
   adapter(provider: BillingProvider): BillingProviderAdapter {
@@ -218,11 +220,32 @@ export class BillingService {
       cancelAtPeriodEnd: false,
     };
 
+    // Read before writing so the email can be decided on the transition rather
+    // than the end state. `subscription_active` also arrives for routine
+    // updates — a renewal pushing `renewsAt` forward is the same event kind as
+    // a first purchase, and confirming a subscription every month is spam.
+    const previous = await this.prisma.subscription.findUnique({
+      where: { userId: event.userId! },
+      select: { plan: true, status: true },
+    });
+
     await this.prisma.subscription.upsert({
       where: { userId: event.userId! },
       create: { userId: event.userId!, ...data },
       update: data,
     });
+
+    const isNew = !previous || previous.status !== SubStatus.active;
+    const changedPlan = previous?.plan !== plan;
+
+    if (isNew || changedPlan) {
+      await this.billingMail.sendActivated(
+        event.userId!,
+        plan,
+        seatsFor(plan),
+        event.renewsAt ?? null,
+      );
+    }
   }
 
   /**
@@ -239,22 +262,55 @@ export class BillingService {
    * SubscriptionSweeperService is what flips both at `renewsAt`.
    */
   private async cancel(event: BillingEvent): Promise<void> {
-    await this.prisma.subscription.updateMany({
-      where: { userId: event.userId! },
+    // Only rows not already flagged, so a repeated cancellation webhook cannot
+    // produce a second confirmation. The count is the transition.
+    const { count } = await this.prisma.subscription.updateMany({
+      where: { userId: event.userId!, cancelAtPeriodEnd: false },
       data: {
         cancelAtPeriodEnd: true,
         ...(event.renewsAt ? { renewsAt: event.renewsAt } : {}),
       },
     });
+
+    if (count === 0) return;
+
+    const subscription = await this.prisma.subscription.findUnique({
+      where: { userId: event.userId! },
+      select: { plan: true, renewsAt: true },
+    });
+
+    if (subscription) {
+      await this.billingMail.sendCancelled(
+        event.userId!,
+        subscription.plan,
+        subscription.renewsAt,
+      );
+    }
   }
 
   private async markPastDue(userId: string): Promise<void> {
     // Not a downgrade: processors retry a failed charge for days, and pulling
     // access on the first failure would punish an expired card.
-    await this.prisma.subscription.updateMany({
-      where: { userId },
+    //
+    // Scoped to rows that are not already past due, which makes the update
+    // itself the transition test. Both processors fire payment_failed on every
+    // retry attempt, so an unguarded send would mail the same customer four or
+    // five times about one expired card.
+    const { count } = await this.prisma.subscription.updateMany({
+      where: { userId, status: { not: SubStatus.past_due } },
       data: { status: SubStatus.past_due },
     });
+
+    if (count === 0) return;
+
+    const subscription = await this.prisma.subscription.findUnique({
+      where: { userId },
+      select: { plan: true },
+    });
+
+    if (subscription) {
+      await this.billingMail.sendPaymentFailed(userId, subscription.plan);
+    }
   }
 
   /** Stop a subscription renewing, at the customer's request. */
