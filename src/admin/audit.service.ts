@@ -39,10 +39,63 @@ export class AuditService {
     }
   }
 
-  list(limit = 200) {
-    return this.prisma.ownerAuditLog.findMany({
+  /**
+   * Recent entries, with the people named.
+   *
+   * The table stores bare user ids, which makes the log almost unreadable —
+   * "who granted this role" is the first question anyone asks it, and a
+   * truncated UUID does not answer it. Identities are resolved in one extra
+   * query rather than a join per row, and a null actor/target simply means the
+   * account has since been deleted.
+   */
+  async list(limit = 200) {
+    const entries = await this.prisma.ownerAuditLog.findMany({
       orderBy: { createdAt: 'desc' },
       take: limit,
     });
+
+    if (entries.length === 0) return [];
+
+    const ids = [
+      ...new Set(
+        entries.flatMap((entry) =>
+          [entry.actorId, entry.targetUserId].filter(
+            (id): id is string => id !== null,
+          ),
+        ),
+      ),
+    ];
+
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: ids } },
+      select: {
+        id: true,
+        email: true,
+        profile: { select: { displayName: true, username: true } },
+      },
+    });
+
+    const byId = new Map(users.map((user) => [user.id, user]));
+
+    const describe = (id: string | null) => {
+      if (!id) return null;
+
+      const user = byId.get(id);
+
+      if (!user) return null;
+
+      return {
+        id,
+        email: user.email,
+        displayName: user.profile?.displayName ?? null,
+        username: user.profile?.username ?? null,
+      };
+    };
+
+    return entries.map((entry) => ({
+      ...entry,
+      actor: describe(entry.actorId),
+      target: describe(entry.targetUserId),
+    }));
   }
 }

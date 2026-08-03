@@ -1,4 +1,5 @@
-import { IsEnum, IsIn } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsEnum, IsIn, IsInt, IsOptional, Max, Min } from 'class-validator';
 
 import { AppRole, PlanTier, SubStatus } from '../../generated/prisma/enums';
 
@@ -21,4 +22,18 @@ export class UpdateSubscriptionDto {
 
   @IsEnum(SubStatus)
   status!: SubStatus;
+}
+
+export class AuditLogQueryDto {
+  /**
+   * Bounded in the DTO rather than clamped in the service. The owner console's
+   * equivalent clamps, which silently returns 500 rows for `limit=99999`; a
+   * rejected request is clearer than a quietly different one.
+   */
+  @Type(() => Number)
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  limit = 200;
 }

@@ -39,18 +39,27 @@ export class AdminService {
       schedules,
       followups,
       bookings,
+      bookingRequests,
       pendingRoleRequests,
       workspaces,
       newUsers7d,
       newSchedules7d,
     ] = await Promise.all([
-      this.prisma.profile.count(),
+      // `user`, not `profile`. They are one-to-one today, but a user whose
+      // profile row is missing is exactly the account an operator most needs
+      // to see, and counting profiles would hide it.
+      this.prisma.user.count(),
       this.prisma.schedule.count(),
       this.prisma.followup.count(),
+      // Bookings, not booking *requests*. These were transposed: the card read
+      // "Bookings" and showed the count of `booking_requests`, which is the
+      // "request a time" inbox — a different model that is usually empty. The
+      // dashboard reported zero bookings on an instance that had them.
+      this.prisma.booking.count(),
       this.prisma.bookingRequest.count(),
       this.prisma.roleRequest.count({ where: { status: 'pending' } }),
       this.prisma.workspace.count(),
-      this.prisma.profile.count({ where: { createdAt: { gte: since } } }),
+      this.prisma.user.count({ where: { createdAt: { gte: since } } }),
       this.prisma.schedule.count({ where: { createdAt: { gte: since } } }),
     ]);
 
@@ -59,6 +68,7 @@ export class AdminService {
       schedules,
       followups,
       bookings,
+      bookingRequests,
       pendingRoleRequests,
       workspaces,
       newUsers7d,
@@ -296,6 +306,20 @@ export class AdminService {
     await this.audit.record(actorId, 'schedule.delete', null, {
       scheduleId: id,
     });
+  }
+
+  /**
+   * The audit trail. Admin-readable, unlike the owner console's copy.
+   *
+   * No separate permission from the rest of this console: an admin who can
+   * grant roles and delete schedules can already see the consequences of every
+   * action recorded here, and hiding the record from the people taking the
+   * actions is what created the accountability gap in the first place.
+   */
+  async auditLog(actorId: string, limit: number) {
+    await this.platformRoles.assertAdmin(actorId);
+
+    return this.audit.list(limit);
   }
 
   async listBookingRequests(actorId: string) {

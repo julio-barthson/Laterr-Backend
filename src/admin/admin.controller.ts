@@ -8,6 +8,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Query,
 } from '@nestjs/common';
 
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -15,7 +16,11 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import type { AuthenticatedUser } from '../auth/auth.types';
 import { AppRole } from '../generated/prisma/enums';
 import { AdminService } from './admin.service';
-import { SetUserRoleDto, UpdateSubscriptionDto } from './dto/admin.dto';
+import {
+  AuditLogQueryDto,
+  SetUserRoleDto,
+  UpdateSubscriptionDto,
+} from './dto/admin.dto';
 import { DecideRoleRequestDto } from '../roles/dto/role-request.dto';
 
 /**
@@ -97,6 +102,23 @@ export class AdminController {
   @Get('booking-requests')
   bookingRequests(@CurrentUser() user: AuthenticatedUser) {
     return this.admin.listBookingRequests(user.id);
+  }
+
+  /**
+   * The audit trail, readable by the admins who fill it.
+   *
+   * Every privileged action here is recorded, but until now only the owner
+   * console could read the table — so an admin could grant roles, delete other
+   * people's schedules and change plans with no way to see what they or any
+   * other admin had done. An append-only log nobody can read is not
+   * accountability.
+   */
+  @Get('audit-log')
+  auditLog(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: AuditLogQueryDto,
+  ) {
+    return this.admin.auditLog(user.id, query.limit);
   }
 }
 
