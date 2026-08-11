@@ -1,5 +1,13 @@
 import type { RenderedEmail } from '../mail.types';
-import { button, escapeHtml, layout, muted, paragraph } from './layout';
+import {
+  button,
+  callout,
+  escapeHtml,
+  layout,
+  muted,
+  paragraph,
+  secondaryButton,
+} from './layout';
 
 export interface CalendarDisconnectedInput {
   /** The external account that stopped working, so the host knows which one. */
@@ -32,9 +40,12 @@ export function calendarDisconnectedEmail({
     paragraph(
       `Laterr can no longer read your ${escapeHtml(provider)} calendar (<strong>${escapeHtml(accountEmail)}</strong>).`,
     ),
-    paragraph(
-      '<strong>Until you reconnect it, your booking page can offer times you are already busy</strong> — Laterr has no way to see those commitments, so it assumes you are free.',
-    ),
+    callout({
+      eyebrow: 'What this means right now',
+      title: 'Your booking page can offer times you are already busy.',
+      body: 'Laterr has no way to see those commitments, so it assumes you are free.',
+      tone: 'critical',
+    }),
     button(settingsUrl, 'Reconnect my calendar'),
     muted(
       'This usually happens when access is revoked in your Google account, or a password change invalidates it. Reconnecting takes a few seconds and nothing else changes.',
@@ -46,6 +57,10 @@ export function calendarDisconnectedEmail({
     campaign: 'calendar-disconnected',
     html: layout({
       heading: 'Your calendar is disconnected',
+      eyebrow: 'Action needed',
+      preheader:
+        'People can book over meetings you already have until you reconnect.',
+      tone: 'critical',
       bodyHtml,
       supportEmail,
     }),
@@ -102,10 +117,10 @@ export function meetingLinkEmail({
         : `${escapeHtml(hostName)} has added a joining link for your ${escapeHtml(eventName)} on ${escapeHtml(when)}.`,
     ),
     button(meetingUrl, 'Join the meeting'),
-    paragraph(
-      `<span style="word-break:break-all;">${escapeHtml(meetingUrl)}</span>`,
+    muted(
+      `Or paste this in: <a href="${escapeHtml(meetingUrl)}" style="color:#008FDB;word-break:break-all;">${escapeHtml(meetingUrl)}</a>`,
     ),
-    muted(`Need to cancel or reschedule? ${escapeHtml(manageUrl)}`),
+    secondaryButton(manageUrl, 'Cancel or reschedule'),
   ].join('\n');
 
   return {
@@ -113,7 +128,16 @@ export function meetingLinkEmail({
       ? `Updated joining link: ${eventName}`
       : `Joining link for ${eventName}`,
     campaign: changed ? 'meeting-link-changed' : 'meeting-link-added',
-    html: layout({ heading, bodyHtml, supportEmail }),
+    html: layout({
+      heading,
+      eyebrow: changed ? 'Link updated' : 'How to join',
+      preheader: changed
+        ? `${eventName} on ${when} — the old link will not work.`
+        : `${eventName} on ${when}.`,
+      tone: changed ? 'attention' : 'brand',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       changed
         ? `${hostName} has changed the joining link for your ${eventName} on ${when}. The previous link will not work.`

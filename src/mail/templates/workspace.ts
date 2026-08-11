@@ -30,7 +30,14 @@ export function inviteAcceptedEmail({
   return {
     subject: `${memberName} joined ${workspaceName}`,
     campaign: 'workspace-invite-accepted',
-    html: layout({ heading: 'Invite accepted', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Invite accepted',
+      eyebrow: 'Workspace',
+      preheader: `${memberName} has joined ${workspaceName}.`,
+      tone: 'positive',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `${memberName} (${memberEmail}) accepted your invite and has joined ${workspaceName}.`,
       '',
@@ -68,6 +75,9 @@ export function memberRemovedEmail({
     campaign: 'workspace-member-removed',
     html: layout({
       heading: 'Removed from a workspace',
+      eyebrow: 'Workspace',
+      preheader: 'Your own account, schedules and bookings are untouched.',
+      tone: 'attention',
       bodyHtml,
       supportEmail,
     }),
@@ -106,7 +116,13 @@ export function memberRoleChangedEmail({
   return {
     subject: `Your role in ${workspaceName} changed`,
     campaign: 'workspace-role-changed',
-    html: layout({ heading: 'Your role changed', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Your role changed',
+      eyebrow: 'Workspace',
+      preheader: `You are now ${role} in ${workspaceName}.`,
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `Your role in ${workspaceName} is now ${role}.`,
       '',

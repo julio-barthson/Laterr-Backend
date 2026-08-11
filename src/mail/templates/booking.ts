@@ -2,11 +2,13 @@ import { formatInTz } from '../../booking/tz';
 import type { RenderedEmail } from '../mail.types';
 import {
   button,
+  callout,
+  details,
   escapeHtml,
   fallbackLink,
   layout,
-  muted,
   paragraph,
+  secondaryButton,
 } from './layout';
 
 /**
@@ -76,26 +78,6 @@ function formatTimeRange(
   return `${start} – ${end}${zone ? ` (${zone})` : ''}`;
 }
 
-/**
- * The when/who/where block every booking email carries.
- *
- * A table rather than a list because Outlook collapses the margins on stacked
- * paragraphs, which turns the details into an unreadable run of text.
- */
-function detailsTable(rows: Array<[string, string]>): string {
-  const cells = rows
-    .map(
-      ([label, value]) => `
-        <tr>
-          <td style="padding:6px 16px 6px 0;font-family:Helvetica,Arial,sans-serif;font-size:13px;color:#6b7683;white-space:nowrap;vertical-align:top;">${escapeHtml(label)}</td>
-          <td style="padding:6px 0;font-family:Helvetica,Arial,sans-serif;font-size:15px;color:#242b33;vertical-align:top;">${escapeHtml(value)}</td>
-        </tr>`,
-    )
-    .join('');
-
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;">${cells}</table>`;
-}
-
 function detailRows(context: BookingEmailContext): Array<[string, string]> {
   const rows: Array<[string, string]> = [
     ['When', formatDay(context.startsAt, context.timezone)],
@@ -124,6 +106,19 @@ function textDetails(context: BookingEmailContext): string[] {
   return lines;
 }
 
+/**
+ * "Cancel or reschedule" as an outlined pill plus the bare URL.
+ *
+ * The URL stays visible: the manage link carries the cancel token, and an
+ * invitee whose client strips the button still needs a way to get out of a
+ * meeting they can no longer make.
+ */
+function manageBlock(manageUrl: string, label: string): string {
+  return [secondaryButton(manageUrl, label), fallbackLink(manageUrl)].join(
+    '\n',
+  );
+}
+
 /** Confirmation to the person who booked. */
 export function bookingConfirmedInviteeEmail(
   context: BookingEmailContext,
@@ -134,10 +129,9 @@ export function bookingConfirmedInviteeEmail(
     paragraph(
       `Your ${escapeHtml(context.eventName)} with ${escapeHtml(context.host.name)} is confirmed. The invitation is attached, so it can go straight onto your calendar.`,
     ),
-    detailsTable(detailRows(context)),
+    details(detailRows(context), 'positive'),
     context.meetingUrl ? button(context.meetingUrl, 'Join the meeting') : '',
-    muted('Need to change it?'),
-    fallbackLink(context.manageUrl),
+    manageBlock(context.manageUrl, 'Cancel or reschedule'),
   ]
     .filter(Boolean)
     .join('\n');
@@ -145,7 +139,14 @@ export function bookingConfirmedInviteeEmail(
   return {
     subject: `Confirmed: ${context.eventName} with ${context.host.name}`,
     campaign: 'booking-confirmed-invitee',
-    html: layout({ heading, bodyHtml, supportEmail: context.supportEmail }),
+    html: layout({
+      heading,
+      eyebrow: 'Booking confirmed',
+      preheader: `${formatDay(context.startsAt, context.timezone)}, ${formatTimeRange(context.startsAt, context.endsAt, context.timezone)}`,
+      tone: 'positive',
+      bodyHtml,
+      supportEmail: context.supportEmail,
+    }),
     text: [
       `Your ${context.eventName} with ${context.host.name} is confirmed.`,
       '',
@@ -167,10 +168,13 @@ export function bookingConfirmedHostEmail(
     paragraph(
       `${escapeHtml(context.invitee.name)} booked your ${escapeHtml(context.eventName)}.`,
     ),
-    detailsTable([
-      ...detailRows(context),
-      ['Who', `${context.invitee.name} (${context.invitee.email})`],
-    ]),
+    details(
+      [
+        ...detailRows(context),
+        ['Who', `${context.invitee.name} (${context.invitee.email})`],
+      ],
+      'positive',
+    ),
     context.meetingUrl ? button(context.meetingUrl, 'Join the meeting') : '',
   ]
     .filter(Boolean)
@@ -179,7 +183,14 @@ export function bookingConfirmedHostEmail(
   return {
     subject: `New booking: ${context.eventName} with ${context.invitee.name}`,
     campaign: 'booking-confirmed-host',
-    html: layout({ heading, bodyHtml, supportEmail: context.supportEmail }),
+    html: layout({
+      heading,
+      eyebrow: 'On your calendar',
+      preheader: `${context.invitee.name} — ${formatDay(context.startsAt, context.timezone)}, ${formatTimeRange(context.startsAt, context.endsAt, context.timezone)}`,
+      tone: 'positive',
+      bodyHtml,
+      supportEmail: context.supportEmail,
+    }),
     text: [
       `${context.invitee.name} booked your ${context.eventName}.`,
       '',
@@ -209,10 +220,14 @@ export function bookingCancelledEmail(
       : `${other} cancelled your ${context.eventName}.`;
 
   const bodyHtml = [
-    paragraph(escapeHtml(opener)),
-    detailsTable(detailRows(context)),
+    paragraph(`${escapeHtml(opener)} It is off both calendars.`),
+    details(detailRows(context), 'attention'),
     context.reason
-      ? paragraph(`<strong>Reason:</strong> ${escapeHtml(context.reason)}`)
+      ? callout({
+          eyebrow: 'Reason given',
+          title: context.reason,
+          tone: 'attention',
+        })
       : '',
     recipient === 'invitee' && context.rebookUrl
       ? button(context.rebookUrl, 'Book another time')
@@ -226,11 +241,14 @@ export function bookingCancelledEmail(
     campaign: `booking-cancelled-${recipient}`,
     html: layout({
       heading: 'Booking cancelled',
+      eyebrow: 'No longer happening',
+      preheader: `${context.eventName} on ${formatDay(context.startsAt, context.timezone)} is off.`,
+      tone: 'attention',
       bodyHtml,
       supportEmail: context.supportEmail,
     }),
     text: [
-      opener,
+      `${opener} It is off both calendars.`,
       '',
       ...textDetails(context),
       ...(context.reason ? ['', `Reason: ${context.reason}`] : []),
@@ -263,13 +281,16 @@ export function bookingRescheduledEmail(
     paragraph(
       `Your ${escapeHtml(context.eventName)} with ${escapeHtml(other)} has moved. The updated invitation is attached and will replace the old entry on your calendar.`,
     ),
-    detailsTable([...detailRows(context), ['Was', previous]]),
+    details([...detailRows(context), ['Was', previous]], 'attention'),
     context.reason
-      ? paragraph(`<strong>Reason:</strong> ${escapeHtml(context.reason)}`)
+      ? callout({
+          eyebrow: 'Reason given',
+          title: context.reason,
+          tone: 'attention',
+        })
       : '',
     context.meetingUrl ? button(context.meetingUrl, 'Join the meeting') : '',
-    muted('Need to change it again?'),
-    fallbackLink(context.manageUrl),
+    manageBlock(context.manageUrl, 'Cancel or reschedule again'),
   ]
     .filter(Boolean)
     .join('\n');
@@ -279,6 +300,9 @@ export function bookingRescheduledEmail(
     campaign: `booking-rescheduled-${recipient}`,
     html: layout({
       heading: 'Booking rescheduled',
+      eyebrow: 'New time',
+      preheader: `Now ${formatDay(context.startsAt, context.timezone)}, ${formatTimeRange(context.startsAt, context.endsAt, context.timezone)}`,
+      tone: 'attention',
       bodyHtml,
       supportEmail: context.supportEmail,
     }),
@@ -310,14 +334,18 @@ export function bookingReminderEmail(
     paragraph(
       `A reminder that your ${escapeHtml(context.eventName)} with ${escapeHtml(other)} starts ${escapeHtml(context.leadLabel)}.`,
     ),
-    detailsTable(detailRows(context)),
+    details(detailRows(context)),
     context.meetingUrl ? button(context.meetingUrl, 'Join the meeting') : '',
     recipient === 'invitee'
-      ? muted(
-          `Can't make it? Let ${escapeHtml(context.host.name)} know by cancelling rather than leaving them waiting.`,
-        )
+      ? callout({
+          eyebrow: "Can't make it?",
+          title: `Let ${context.host.name} know by cancelling.`,
+          body: 'It frees the slot for someone else — and beats leaving them waiting.',
+        })
       : '',
-    recipient === 'invitee' ? fallbackLink(context.manageUrl) : '',
+    recipient === 'invitee'
+      ? manageBlock(context.manageUrl, 'Cancel or reschedule')
+      : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -327,6 +355,8 @@ export function bookingReminderEmail(
     campaign: `booking-reminder-${recipient}`,
     html: layout({
       heading: `Starting ${context.leadLabel}`,
+      eyebrow: 'Reminder',
+      preheader: `${context.eventName} with ${other} — ${formatTimeRange(context.startsAt, context.endsAt, context.timezone)}`,
       bodyHtml,
       supportEmail: context.supportEmail,
     }),

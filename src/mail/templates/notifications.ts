@@ -1,6 +1,9 @@
 import type { RenderedEmail } from '../mail.types';
 import {
   button,
+  callout,
+  codeBlock,
+  details,
   escapeHtml,
   fallbackLink,
   layout,
@@ -48,9 +51,8 @@ export function workspaceInviteEmail({
       `${escapeHtml(inviterName)} invited you to join <strong>${escapeHtml(workspaceName)}</strong> on Laterr as ${escapeHtml(role)}.`,
     ),
     button(acceptUrl, 'Accept the invite'),
-    paragraph(
-      `Or enter this code from your workspaces page:<br /><code style="display:inline-block;margin-top:6px;padding:8px 12px;background:#f5f7f9;border-radius:6px;font-size:15px;letter-spacing:0.05em;">${escapeHtml(code)}</code>`,
-    ),
+    muted('Or enter this code from your workspaces page:'),
+    codeBlock(code),
     fallbackLink(acceptUrl),
     muted(`This invite expires on ${escapeHtml(expires)}.`),
   ].join('\n');
@@ -60,6 +62,8 @@ export function workspaceInviteEmail({
     campaign: 'workspace-invite',
     html: layout({
       heading: `Join ${workspaceName}`,
+      eyebrow: 'Invitation',
+      preheader: `${inviterName} invited you as ${role}.`,
       bodyHtml,
       supportEmail,
     }),
@@ -101,12 +105,11 @@ export function bookingRequestReceivedEmail({
     paragraph(
       `${escapeHtml(guestName)} asked to meet you. Nothing is on your calendar yet — it is added when you accept.`,
     ),
-    paragraph(
-      `<strong>Preferred time:</strong> ${escapeHtml(preferredAt)}<br /><strong>From:</strong> ${escapeHtml(guestName)} (${escapeHtml(guestEmail)})`,
-    ),
-    message
-      ? paragraph(`<strong>Their message:</strong><br />${escapeHtml(message)}`)
-      : '',
+    details([
+      ['Preferred', preferredAt],
+      ['From', `${guestName} (${guestEmail})`],
+    ]),
+    message ? callout({ eyebrow: 'Their message', title: message }) : '',
     button(requestsUrl, 'Accept or decline'),
   ]
     .filter(Boolean)
@@ -115,7 +118,13 @@ export function bookingRequestReceivedEmail({
   return {
     subject: `${guestName} asked to meet you`,
     campaign: 'booking-request-received',
-    html: layout({ heading: 'New meeting request', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'New meeting request',
+      eyebrow: 'Needs your decision',
+      preheader: `${guestName} — ${preferredAt}. Nothing is on your calendar yet.`,
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `Hi ${hostName},`,
       '',
@@ -172,7 +181,16 @@ export function bookingRequestDecidedEmail({
       ? `${hostName} accepted your meeting request`
       : `${hostName} declined your meeting request`,
     campaign: `booking-request-${accepted ? 'accepted' : 'declined'}`,
-    html: layout({ heading, bodyHtml, supportEmail }),
+    html: layout({
+      heading,
+      eyebrow: 'Meeting request',
+      preheader: accepted
+        ? `${hostName} accepted ${preferredAt}.`
+        : `${hostName} could not make ${preferredAt}.`,
+      tone: accepted ? 'positive' : 'attention',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `Hi ${guestName},`,
       '',
@@ -206,9 +224,7 @@ export function roleRequestSubmittedEmail({
     paragraph(
       `<strong>${escapeHtml(requesterEmail)}</strong> requested the <strong>${escapeHtml(requestedRole)}</strong> role.`,
     ),
-    reason
-      ? paragraph(`<strong>Their reason:</strong><br />${escapeHtml(reason)}`)
-      : '',
+    reason ? callout({ eyebrow: 'Their reason', title: reason }) : '',
     button(reviewUrl, 'Review the request'),
   ]
     .filter(Boolean)
@@ -217,7 +233,13 @@ export function roleRequestSubmittedEmail({
   return {
     subject: `Role request: ${requestedRole} for ${requesterEmail}`,
     campaign: 'role-request-submitted',
-    html: layout({ heading: 'New role request', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'New role request',
+      eyebrow: 'Needs review',
+      preheader: `${requesterEmail} requested the ${requestedRole} role.`,
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `${requesterEmail} requested the ${requestedRole} role.`,
       ...(reason ? ['', `Their reason: ${reason}`] : []),
@@ -248,7 +270,13 @@ export function roleRequestDecidedEmail({
         ? `Your request for the <strong>${escapeHtml(requestedRole)}</strong> role was approved. It is active now — you may need to reload Laterr to see the new options.`
         : `Your request for the <strong>${escapeHtml(requestedRole)}</strong> role was not approved.`,
     ),
-    note ? paragraph(`<strong>Note:</strong> ${escapeHtml(note)}`) : '',
+    note
+      ? callout({
+          eyebrow: 'Note',
+          title: note,
+          tone: approved ? 'positive' : 'attention',
+        })
+      : '',
     approved ? button(appUrl, 'Open Laterr') : '',
   ]
     .filter(Boolean)
@@ -261,6 +289,11 @@ export function roleRequestDecidedEmail({
     campaign: `role-request-${approved ? 'approved' : 'declined'}`,
     html: layout({
       heading: approved ? 'Role approved' : 'Role request declined',
+      eyebrow: 'Role request',
+      preheader: approved
+        ? `The ${requestedRole} role is active on your account now.`
+        : `Your request for the ${requestedRole} role was not approved.`,
+      tone: approved ? 'positive' : 'attention',
       bodyHtml,
       supportEmail,
     }),

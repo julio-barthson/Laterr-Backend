@@ -1,5 +1,13 @@
 import type { RenderedEmail } from '../mail.types';
-import { button, escapeHtml, layout, muted, paragraph } from './layout';
+import {
+  button,
+  callout,
+  details,
+  escapeHtml,
+  layout,
+  muted,
+  paragraph,
+} from './layout';
 
 /**
  * Account and security notices.
@@ -48,7 +56,14 @@ export function accountDeletedEmail({
   return {
     subject: 'Your Laterr account has been closed',
     campaign: 'account-deleted',
-    html: layout({ heading: 'Account closed', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Account closed',
+      eyebrow: 'Account',
+      preheader: `The account for ${email} has been closed by an administrator.`,
+      tone: 'critical',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `The Laterr account for ${email} has been closed by an administrator.`,
       '',
@@ -83,7 +98,15 @@ export function sessionsEndedEmail({
   return {
     subject: 'You have been signed out of Laterr',
     campaign: 'sessions-ended',
-    html: layout({ heading: 'Signed out everywhere', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Signed out everywhere',
+      eyebrow: 'Account security',
+      preheader:
+        'Your account and everything in it are unaffected — just sign back in.',
+      tone: 'attention',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       'You have been signed out of Laterr on every device by an administrator.',
       '',
@@ -121,17 +144,11 @@ export function newSignInEmail({
 
   const bodyHtml = [
     paragraph('Your Laterr account was signed in to from a new device.'),
-    paragraph(
-      [
-        `<strong>Device:</strong> ${escapeHtml(device)}`,
-        ipAddress
-          ? `<strong>IP address:</strong> ${escapeHtml(ipAddress)}`
-          : '',
-        `<strong>When:</strong> ${escapeHtml(when)}`,
-      ]
-        .filter(Boolean)
-        .join('<br />'),
-    ),
+    details([
+      ['Device', device],
+      ...(ipAddress ? [['IP address', ipAddress] as [string, string]] : []),
+      ['When', when],
+    ]),
     muted(
       'If this was you, there is nothing to do. If it was not, change your password — that signs out every other device immediately.',
     ),
@@ -141,7 +158,13 @@ export function newSignInEmail({
   return {
     subject: 'New sign-in to your Laterr account',
     campaign: 'new-device-signin',
-    html: layout({ heading: 'New sign-in', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'New sign-in',
+      eyebrow: 'Account security',
+      preheader: `${device} — if that was you, there is nothing to do.`,
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       'Your Laterr account was signed in to from a new device.',
       '',
@@ -180,16 +203,25 @@ export function googleLinkedEmail({
     paragraph(
       'Your password still works as before. This was only possible because Google confirmed that address belongs to you.',
     ),
-    muted(
-      'If you did not do this, change your password — that signs out every other device immediately.',
-    ),
+    callout({
+      eyebrow: 'If you did not do this',
+      title: 'Change your password.',
+      body: 'That signs out every other device immediately.',
+      tone: 'attention',
+    }),
     button(secureAccountUrl, 'Change my password'),
   ].join('\n');
 
   return {
     subject: 'Google sign-in was added to your Laterr account',
     campaign: 'google-linked',
-    html: layout({ heading: 'Google sign-in added', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Google sign-in added',
+      eyebrow: 'Account security',
+      preheader: `${googleEmail} can now be used to sign in. Your password still works.`,
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `The Google account ${googleEmail} can now be used to sign in to your Laterr account.`,
       '',

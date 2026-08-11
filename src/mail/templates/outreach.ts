@@ -1,5 +1,12 @@
 import type { RenderedEmail } from '../mail.types';
-import { button, escapeHtml, layout, muted, paragraph } from './layout';
+import {
+  button,
+  details,
+  escapeHtml,
+  layout,
+  muted,
+  paragraph,
+} from './layout';
 
 /**
  * Unprompted outreach: the two emails Laterr sends because it decided to, not
@@ -40,14 +47,21 @@ export function checkInEmail({
     paragraph(escapeHtml(message).replace(/\n/g, '<br />')),
     button(replyUrl, 'Reply in Laterr'),
     muted(
-      `You are getting this because Laterr checks in after your schedules. <a href="${escapeHtml(unsubscribeUrl)}" style="color:#6b7683;">Turn these off</a>.`,
+      'You are getting this because Laterr checks in after your schedules.',
     ),
   ].join('\n');
 
   return {
     subject: `How did ${scheduleTitle} go?`,
     campaign: 'post-event-checkin',
-    html: layout({ heading: 'Checking in', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Checking in',
+      eyebrow: 'After your schedule',
+      preheader: `A quick word about ${scheduleTitle}.`,
+      bodyHtml,
+      supportEmail,
+      unsubscribeUrl,
+    }),
     text: [
       message,
       '',
@@ -90,27 +104,28 @@ export function scheduleReminderEmail({
     paragraph(
       `<strong>${escapeHtml(title)}</strong> is ${escapeHtml(leadLabel)}.`,
     ),
-    paragraph(
-      [
-        `<strong>When:</strong> ${escapeHtml(when)}`,
-        location ? `<strong>Where:</strong> ${escapeHtml(location)}` : '',
-        notes ? `<strong>Notes:</strong> ${escapeHtml(notes)}` : '',
-      ]
-        .filter(Boolean)
-        .join('<br />'),
-    ),
+    details([
+      ['When', when],
+      ...(location ? [['Where', location] as [string, string]] : []),
+      ...(notes ? [['Notes', notes] as [string, string]] : []),
+    ]),
     meetingUrl
       ? button(meetingUrl, 'Join')
       : button(scheduleUrl, 'Open in Laterr'),
-    muted(
-      `Reminders for your ${escapeHtml(category)} schedules. <a href="${escapeHtml(unsubscribeUrl)}" style="color:#6b7683;">Turn these off</a>.`,
-    ),
+    muted(`Reminders for your ${escapeHtml(category)} schedules.`),
   ].join('\n');
 
   return {
     subject: `${title} — ${leadLabel}`,
     campaign: 'schedule-reminder',
-    html: layout({ heading: title, bodyHtml, supportEmail }),
+    html: layout({
+      heading: title,
+      eyebrow: `Coming up ${leadLabel}`,
+      preheader: `${when}${location ? ` · ${location}` : ''}`,
+      bodyHtml,
+      supportEmail,
+      unsubscribeUrl,
+    }),
     text: [
       `${title} is ${leadLabel}.`,
       '',

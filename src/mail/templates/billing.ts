@@ -1,5 +1,13 @@
 import type { RenderedEmail } from '../mail.types';
-import { button, escapeHtml, layout, muted, paragraph } from './layout';
+import {
+  button,
+  callout,
+  details,
+  escapeHtml,
+  layout,
+  muted,
+  paragraph,
+} from './layout';
 
 /**
  * Billing email.
@@ -56,16 +64,16 @@ export function subscriptionActivatedEmail({
     paragraph(
       `Your <strong>${escapeHtml(planName)}</strong> plan is active. Thank you.`,
     ),
-    paragraph(
+    details(
       [
-        price ? `<strong>Charged:</strong> ${escapeHtml(price)}` : '',
-        seats > 1 ? `<strong>Seats:</strong> ${seats}` : '',
-        renewsAt
-          ? `<strong>Renews:</strong> ${escapeHtml(formatDate(renewsAt))}`
-          : '',
-      ]
-        .filter(Boolean)
-        .join('<br />'),
+        ['Plan', planName],
+        ...(price ? [['Charged', price] as [string, string]] : []),
+        ...(seats > 1 ? [['Seats', String(seats)] as [string, string]] : []),
+        ...(renewsAt
+          ? [['Renews', formatDate(renewsAt)] as [string, string]]
+          : []),
+      ],
+      'positive',
     ),
     button(billingUrl, 'Manage your plan'),
     muted(
@@ -76,7 +84,14 @@ export function subscriptionActivatedEmail({
   return {
     subject: `Your Laterr ${planName} plan is active`,
     campaign: 'subscription-activated',
-    html: layout({ heading: 'Subscription confirmed', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Subscription confirmed',
+      eyebrow: 'Billing',
+      preheader: `Your ${planName} plan is active${price ? ` — ${price}` : ''}.`,
+      tone: 'positive',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `Your ${planName} plan is active. Thank you.`,
       '',
@@ -113,21 +128,28 @@ export function paymentFailedEmail({
     paragraph(
       `We could not take payment for your <strong>${escapeHtml(planName)}</strong> plan. This is usually an expired card or a bank declining an unfamiliar charge.`,
     ),
-    paragraph(
-      retryUntil
-        ? `Your plan is still active. We will keep retrying, but if it has not gone through by <strong>${escapeHtml(formatDate(retryUntil))}</strong> the plan will drop back to the free tier.`
-        : 'Your plan is still active for now. We will keep retrying for a few days before it drops back to the free tier.',
-    ),
+    callout({
+      eyebrow: 'Your plan is still active',
+      title: retryUntil
+        ? `We keep retrying until ${formatDate(retryUntil)}.`
+        : 'We will keep retrying for a few days.',
+      body: 'After that it drops back to the free tier. Nothing is lost if you fix it in time — your plan simply continues.',
+      tone: 'critical',
+    }),
     button(billingUrl, 'Update your payment details'),
-    muted(
-      'Nothing is lost if you fix it in time — your plan simply continues.',
-    ),
   ].join('\n');
 
   return {
     subject: `Action needed: payment failed for your Laterr ${planName} plan`,
     campaign: 'payment-failed',
-    html: layout({ heading: 'Payment failed', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Payment failed',
+      eyebrow: 'Action needed',
+      preheader: `We could not take payment for your ${planName} plan.`,
+      tone: 'critical',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `We could not take payment for your ${planName} plan. This is usually an`,
       'expired card or a bank declining an unfamiliar charge.',
@@ -171,7 +193,16 @@ export function subscriptionCancelledEmail({
   return {
     subject: `Your Laterr ${planName} plan is set to cancel`,
     campaign: 'subscription-cancelled',
-    html: layout({ heading: 'Cancellation confirmed', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Cancellation confirmed',
+      eyebrow: 'Billing',
+      preheader: accessUntil
+        ? `You keep everything until ${formatDate(accessUntil)}.`
+        : 'You keep everything until the end of the period you paid for.',
+      tone: 'attention',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `Your ${planName} plan will not renew.`,
       '',
@@ -201,16 +232,27 @@ export function subscriptionExpiredEmail({
     paragraph(
       `Your <strong>${escapeHtml(planName)}</strong> plan has ended and your account is now on the free tier.`,
     ),
-    paragraph(
-      'Shared workspaces and role requests are switched off, and you can keep one schedule. Nothing has been deleted — resubscribing turns it all back on exactly as it was.',
-    ),
+    callout({
+      eyebrow: "What's switched off",
+      title:
+        'Shared workspaces and role requests, and you can keep one schedule.',
+      body: 'Nothing has been deleted — resubscribing turns it all back on exactly as it was.',
+      tone: 'attention',
+    }),
     button(billingUrl, 'Choose a plan'),
   ].join('\n');
 
   return {
     subject: `Your Laterr ${planName} plan has ended`,
     campaign: 'subscription-expired',
-    html: layout({ heading: 'Your plan has ended', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Your plan has ended',
+      eyebrow: 'Billing',
+      preheader: 'Your account is now on the free tier. Nothing was deleted.',
+      tone: 'attention',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `Your ${planName} plan has ended and your account is now on the free tier.`,
       '',
@@ -250,9 +292,12 @@ export function renewalReminderEmail({
       : undefined;
 
   const bodyHtml = [
-    paragraph(
-      `Your <strong>${escapeHtml(planName)}</strong> plan renews on <strong>${escapeHtml(formatDate(renewsAt))}</strong>${price ? ` for ${escapeHtml(price)}` : ''}.`,
-    ),
+    paragraph('This is your advance notice — nothing has been charged yet.'),
+    details([
+      ['Plan', planName],
+      ['Renews', formatDate(renewsAt)],
+      ...(price ? [['Amount', price] as [string, string]] : []),
+    ]),
     paragraph(
       'No action is needed if you want to carry on. If you would rather not, cancelling before that date stops the charge and you keep access until then.',
     ),
@@ -262,7 +307,13 @@ export function renewalReminderEmail({
   return {
     subject: `Your Laterr ${planName} plan renews on ${formatDate(renewsAt)}`,
     campaign: 'renewal-reminder',
-    html: layout({ heading: 'Upcoming renewal', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Upcoming renewal',
+      eyebrow: 'Advance notice',
+      preheader: `${planName} renews on ${formatDate(renewsAt)}${price ? ` for ${price}` : ''}.`,
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       `Your ${planName} plan renews on ${formatDate(renewsAt)}${price ? ` for ${price}` : ''}.`,
       '',

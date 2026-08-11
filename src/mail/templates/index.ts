@@ -1,6 +1,7 @@
 import type { RenderedEmail } from '../mail.types';
 import {
   button,
+  callout,
   escapeHtml,
   fallbackLink,
   layout,
@@ -57,15 +58,23 @@ export function passwordResetEmail({
     ),
     button(resetUrl, 'Reset my password'),
     fallbackLink(resetUrl),
-    muted(
-      `This link works once and expires in ${escapeHtml(window)}. If you did not request it, ignore this email — your password stays as it is, and nobody can use the link without access to this inbox.`,
-    ),
+    callout({
+      eyebrow: 'Good to know',
+      title: `The link works once and expires in ${window}.`,
+      body: 'If you did not request it, ignore this email — your password stays as it is, and nobody can use the link without access to this inbox.',
+    }),
   ].join('\n');
 
   return {
     subject: 'Reset your Laterr password',
     campaign: 'password-reset',
-    html: layout({ heading: 'Reset your password', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Reset your password',
+      eyebrow: 'Account security',
+      preheader: `Choose a new password. The link expires in ${window}.`,
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       'Someone asked to reset the password on the Laterr account using this email address.',
       '',
@@ -101,7 +110,13 @@ export function emailVerificationEmail({
   return {
     subject: 'Confirm your email address',
     campaign: 'email-verification',
-    html: layout({ heading: 'Confirm your email', bodyHtml, supportEmail }),
+    html: layout({
+      heading: 'Confirm your email',
+      eyebrow: 'One quick step',
+      preheader: 'Confirm this address so Laterr can reach you about bookings.',
+      bodyHtml,
+      supportEmail,
+    }),
     text: [
       'Confirm this address so Laterr can reach you about bookings — and so you',
       'can recover the account if you ever lose the password.',
@@ -140,9 +155,12 @@ export function passwordChangedEmail({
     paragraph(
       'Every other device has been signed out, so you may need to sign in again elsewhere.',
     ),
-    paragraph(
-      '<strong>If this was not you</strong>, reset your password immediately — whoever made the change is signed in right now.',
-    ),
+    callout({
+      eyebrow: 'If this was not you',
+      title: 'Reset your password immediately.',
+      body: 'Whoever made the change is signed in right now.',
+      tone: 'critical',
+    }),
     button(resetUrl, 'Reset my password'),
     fallbackLink(resetUrl),
   ].join('\n');
@@ -152,6 +170,9 @@ export function passwordChangedEmail({
     campaign: 'password-changed',
     html: layout({
       heading: 'Your password was changed',
+      eyebrow: 'Account security',
+      preheader: `Changed on ${when}. If that was not you, act now.`,
+      tone: 'critical',
       bodyHtml,
       supportEmail,
     }),
