@@ -20,7 +20,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * Monthly price per plan, used only for the MRR estimate on the overview.
  *
  * Ported verbatim from the original, including the fact that these numbers do
- * not match the pricing page ($8.99 / $14.99 / $29.99 / $799). The dashboard was
+ * not match the pricing page ($8.99 / $14.99 / $29.99 / $299). The dashboard was
  * evidently written against an earlier price list and never resynced. Left as
  * found so the figure matches what the original reported; the marketing prices
  * live in the frontend's `marketing-content.ts` and remain the customer-facing
