@@ -9,6 +9,17 @@ import { BillingMailService } from './billing-mail.service';
 import { seatsFor } from './plans';
 
 /**
+ * How long a cancelled subscription with no recorded end date is honoured.
+ *
+ * A null `renewsAt` used to count as *due now*, which meant a customer whose
+ * processor never told us their period end lost access on the next sweep —
+ * within the hour of cancelling, having paid for the month. Long enough to
+ * outlast any monthly period, so nobody loses time they bought; short enough
+ * that a cancelled plan cannot be held free forever.
+ */
+const UNKNOWN_PERIOD_GRACE_DAYS = 31;
+
+/**
  * Drops cancelled subscriptions to trial once the paid period is over.
  *
  * Without this, `cancelAtPeriodEnd` is a flag nothing reads: a customer cancels,
@@ -66,15 +77,25 @@ export class SubscriptionSweeperService {
   /**
    * Expire everything whose paid period has run out.
    *
-   * A null `renewsAt` counts as due. It should not happen — every cancellation
-   * path sets one — but if it ever does, the alternative is a cancelled
-   * customer holding a paid tier permanently for free, which is worse than
-   * ending a period whose end date we never knew.
+   * A null `renewsAt` is measured from `updatedAt` instead — which the
+   * cancellation itself set, so the grace runs from the moment they cancelled.
+   * It should not happen, but it did: Stripe stopped reporting the period end
+   * where we were reading it, so every cancellation recorded null and every
+   * cancelling customer was expired on the next sweep. Treating unknown as
+   * "due immediately" turns one upstream change into revoked paid access,
+   * which is the more expensive way to be wrong.
    */
   async expireDue(now = new Date()): Promise<number> {
+    const graceCutoff = new Date(
+      now.getTime() - UNKNOWN_PERIOD_GRACE_DAYS * 24 * 60 * 60 * 1000,
+    );
+
     const due = {
       cancelAtPeriodEnd: true,
-      OR: [{ renewsAt: { lte: now } }, { renewsAt: null }],
+      OR: [
+        { renewsAt: { lte: now } },
+        { renewsAt: null, updatedAt: { lte: graceCutoff } },
+      ],
     };
 
     // Read first, purely so the log names who was affected. The update below is

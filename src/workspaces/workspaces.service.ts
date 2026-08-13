@@ -269,6 +269,10 @@ export class WorkspacesService {
       );
     }
 
+    // After the duplicate checks, so re-inviting an existing member reports
+    // that rather than blaming the seat count.
+    await this.plans.assertSeatAvailable(context.workspaceId);
+
     const invite = await this.prisma.workspaceInvite.create({
       data: {
         workspaceId: context.workspaceId,
@@ -395,6 +399,28 @@ export class WorkspacesService {
 
     if (invite.expiresAt.getTime() < Date.now()) {
       throw new GoneException('That invite has expired');
+    }
+
+    const alreadyMember = await this.prisma.workspaceMember.findUnique({
+      where: {
+        workspaceId_userId: {
+          workspaceId: invite.workspaceId,
+          userId: actorId,
+        },
+      },
+      select: { id: true },
+    });
+
+    // Checked again at redemption, not just at invite: seats can be lost in
+    // between — the owner downgrades, or another invite is accepted first — and
+    // the invite that was valid when sent would otherwise walk straight past
+    // the limit. Existing members are exempt so re-redeeming a used code stays
+    // idempotent, and pending invites are excluded because this one is among
+    // them and would otherwise consume the seat it is claiming.
+    if (!alreadyMember) {
+      await this.plans.assertSeatAvailable(invite.workspaceId, {
+        countPending: false,
+      });
     }
 
     await this.prisma.$transaction(async (tx) => {

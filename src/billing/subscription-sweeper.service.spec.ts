@@ -63,11 +63,20 @@ describe('expireDue — selection', () => {
 
     await sweeper.expireDue(NOW);
 
+    // A row with no recorded period end is measured from updatedAt — the
+    // moment it was cancelled — rather than counted as due immediately. It
+    // used to be the latter, which meant one upstream field change at Stripe
+    // expired every cancelling customer on the next sweep.
+    const graceCutoff = new Date(NOW.getTime() - 31 * 24 * 60 * 60 * 1000);
+
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: {
           cancelAtPeriodEnd: true,
-          OR: [{ renewsAt: { lte: NOW } }, { renewsAt: null }],
+          OR: [
+            { renewsAt: { lte: NOW } },
+            { renewsAt: null, updatedAt: { lte: graceCutoff } },
+          ],
         },
       }),
     );

@@ -223,6 +223,34 @@ describe('StripeProvider.parseEvent', () => {
     expect(event.renewsAt?.getUTCFullYear()).toBe(2026);
   });
 
+  it('reads the period end from the subscription item', () => {
+    // Stripe moved current_period_end onto items in the 2025-03-31 basil
+    // version, and we pin no Stripe-Version — so a current account sends only
+    // this shape. Reading the old location alone left renewsAt permanently
+    // null, and the sweeper then expired cancelling customers within the hour.
+    const event = stripe().parseEvent(
+      withObject('customer.subscription.updated', {
+        id: 'sub_1',
+        status: 'active',
+        items: { data: [{ current_period_end: 1788000000 }] },
+      }),
+    );
+
+    expect(event.renewsAt?.getUTCFullYear()).toBe(2026);
+  });
+
+  it('carries the period end on a deleted subscription', () => {
+    const event = stripe().parseEvent(
+      withObject('customer.subscription.deleted', {
+        id: 'sub_1',
+        items: { data: [{ current_period_end: 1788000000 }] },
+      }),
+    );
+
+    expect(event.kind).toBe('subscription_cancelled');
+    expect(event.renewsAt?.getUTCFullYear()).toBe(2026);
+  });
+
   it('maps a failed invoice to payment_failed', () => {
     expect(
       stripe().parseEvent(
@@ -259,6 +287,27 @@ describe('PaystackProvider.parseEvent', () => {
       customerId: 'CUS_1',
     });
     expect(event.renewsAt?.toISOString()).toBe('2026-10-01T00:00:00.000Z');
+  });
+
+  it('finds the subscription code nested inside an invoice', () => {
+    // Invoice events nest the subscription rather than putting the code at the
+    // top of `data`. Reading only the flat field left payment_failed with no
+    // subscription id, and so nothing to attribute it to once metadata is
+    // absent — which on a renewal invoice it always is.
+    const event = paystack().parseEvent({
+      event: 'invoice.payment_failed',
+      data: {
+        invoice_code: 'INV_1',
+        subscription: { subscription_code: 'SUB_1' },
+        customer: { customer_code: 'CUS_1' },
+      },
+    });
+
+    expect(event).toMatchObject({
+      kind: 'payment_failed',
+      subscriptionId: 'SUB_1',
+      customerId: 'CUS_1',
+    });
   });
 
   it('derives a stable idempotency key from the payload', () => {

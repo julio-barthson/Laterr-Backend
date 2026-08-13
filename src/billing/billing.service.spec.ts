@@ -45,6 +45,9 @@ function makeService(options: { seenEventIds?: string[] } = {}) {
         return Promise.resolve({ count: 1 });
       }),
       findUnique: jest.fn().mockResolvedValue(null),
+      // The fallback attribution path, for events whose metadata carries no
+      // userId. Null by default: most cases go through metadata.
+      findFirst: jest.fn().mockResolvedValue(null),
     },
   };
 
@@ -218,12 +221,16 @@ describe('handleEvent — plan transitions', () => {
     expect(upserts[0]).toMatchObject({ plan: 'individual', seats: 1 });
   });
 
-  it('does nothing for an event with no userId', async () => {
+  it('does nothing for an event that cannot be attributed to anyone', async () => {
     const { service, prisma } = makeService();
 
     await service.handleEvent(
       BillingProvider.stripe,
-      event({ userId: undefined }),
+      event({
+        userId: undefined,
+        subscriptionId: undefined,
+        customerId: undefined,
+      }),
     );
 
     expect(prisma.subscription.upsert).not.toHaveBeenCalled();
@@ -236,6 +243,50 @@ describe('handleEvent — plan transitions', () => {
     await service.handleEvent(BillingProvider.stripe, event());
 
     expect(prisma.subscription.upsert).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the stored subscription id when metadata has no userId', async () => {
+    // Invoices inherit neither subscription metadata nor client_reference_id on
+    // either processor, so payment_failed always arrives this way. Without the
+    // fallback it was dropped and past_due was never set.
+    const { service, prisma } = makeService();
+    prisma.subscription.findFirst.mockResolvedValue({ userId: USER });
+    prisma.subscription.findUnique.mockResolvedValue({ plan: 'individual' });
+
+    await service.handleEvent(
+      BillingProvider.stripe,
+      event({ kind: 'payment_failed', userId: undefined }),
+    );
+
+    expect(prisma.subscription.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          provider: BillingProvider.stripe,
+          providerSubscriptionId: 'sub_ext',
+        },
+      }),
+    );
+    expect(prisma.subscription.updateMany).toHaveBeenCalled();
+  });
+
+  it('never attributes an event across processors', async () => {
+    // The two id spaces are unrelated; an unscoped match would set someone
+    // else's subscription past due.
+    const { service, prisma } = makeService();
+
+    await service.handleEvent(
+      BillingProvider.paystack,
+      event({ kind: 'payment_failed', userId: undefined }),
+    );
+
+    expect(prisma.subscription.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          provider: BillingProvider.paystack,
+          providerSubscriptionId: 'sub_ext',
+        },
+      }),
+    );
   });
 
   it('records an ignored event without touching the subscription', async () => {

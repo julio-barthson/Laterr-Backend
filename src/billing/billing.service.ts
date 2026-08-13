@@ -168,42 +168,82 @@ export class BillingService {
   ): Promise<void> {
     if (event.kind === 'ignored') return;
 
-    if (!event.userId) {
+    const userId = await this.resolveUserId(provider, event);
+
+    if (!userId) {
       this.logger.warn(
-        `${provider} ${event.rawType} carried no userId in metadata; skipping`,
+        `${provider} ${event.rawType} could not be attributed to a user; skipping`,
       );
-      return;
-    }
-
-    // The user may have been deleted between paying and the hook arriving.
-    const user = await this.prisma.user.findUnique({
-      where: { id: event.userId },
-      select: { id: true },
-    });
-
-    if (!user) {
-      this.logger.warn(`${provider} event for unknown user ${event.userId}`);
       return;
     }
 
     switch (event.kind) {
       case 'subscription_active':
-        await this.activate(provider, event);
+        await this.activate(provider, event, userId);
         break;
 
       case 'subscription_cancelled':
-        await this.cancel(event);
+        await this.cancel(event, userId);
         break;
 
       case 'payment_failed':
-        await this.markPastDue(event.userId);
+        await this.markPastDue(userId);
         break;
     }
+  }
+
+  /**
+   * Whose subscription this event is about.
+   *
+   * Metadata is the happy path, but it is not on every event. Neither processor
+   * copies subscription metadata onto *invoices*, and a Stripe invoice has no
+   * `client_reference_id` either — so `invoice.payment_failed` arrived with no
+   * userId and was dropped every time, meaning `past_due` was never set and the
+   * card-declined email was never sent. Renewal charges have the same shape.
+   *
+   * The stored processor ids are the fallback: by the time an invoice fails
+   * there is necessarily a subscription row holding the id it belongs to.
+   */
+  private async resolveUserId(
+    provider: BillingProvider,
+    event: BillingEvent,
+  ): Promise<string | null> {
+    if (event.userId) {
+      // The user may have been deleted between paying and the hook arriving.
+      const user = await this.prisma.user.findUnique({
+        where: { id: event.userId },
+        select: { id: true },
+      });
+
+      if (user) return user.id;
+
+      this.logger.warn(`${provider} event for unknown user ${event.userId}`);
+    }
+
+    // Without one of these there is nothing to match on, and an unconstrained
+    // findFirst would happily return an arbitrary subscription.
+    if (!event.subscriptionId && !event.customerId) return null;
+
+    // Scoped by provider: the id spaces are unrelated, and matching a Paystack
+    // subscription code against a Stripe one would attribute a payment failure
+    // to a stranger.
+    const match = await this.prisma.subscription.findFirst({
+      where: {
+        provider,
+        ...(event.subscriptionId
+          ? { providerSubscriptionId: event.subscriptionId }
+          : { providerCustomerId: event.customerId }),
+      },
+      select: { userId: true },
+    });
+
+    return match?.userId ?? null;
   }
 
   private async activate(
     provider: BillingProvider,
     event: BillingEvent,
+    userId: string,
   ): Promise<void> {
     const plan = event.plan ?? PlanTier.individual;
 
@@ -214,10 +254,11 @@ export class BillingService {
       provider,
       providerCustomerId: event.customerId ?? null,
       providerSubscriptionId: event.subscriptionId ?? null,
-      renewsAt: event.renewsAt ?? null,
       // Reactivating after a cancellation must clear the flag, or the next
       // period-end sweep would drop a paying customer back to trial.
       cancelAtPeriodEnd: false,
+      // Deliberately absent when the event does not carry one — see below.
+      ...(event.renewsAt ? { renewsAt: event.renewsAt } : {}),
     };
 
     // Read before writing so the email can be decided on the transition rather
@@ -225,13 +266,21 @@ export class BillingService {
     // updates — a renewal pushing `renewsAt` forward is the same event kind as
     // a first purchase, and confirming a subscription every month is spam.
     const previous = await this.prisma.subscription.findUnique({
-      where: { userId: event.userId! },
+      where: { userId },
       select: { plan: true, status: true },
     });
 
+    // `renewsAt` is omitted from `data` rather than nulled when the event has
+    // none, so an update cannot erase a date an earlier event established.
+    // `checkout.session.completed` carries no period end at all and routinely
+    // arrives *after* `customer.subscription.created`, which does — writing null
+    // here would blank it, and the sweeper treats a cancelled row with no
+    // renewsAt as one to expire.
+    //
+    // On create there is nothing to preserve, so an explicit null is correct.
     await this.prisma.subscription.upsert({
-      where: { userId: event.userId! },
-      create: { userId: event.userId!, ...data },
+      where: { userId },
+      create: { userId, renewsAt: null, ...data },
       update: data,
     });
 
@@ -240,7 +289,7 @@ export class BillingService {
 
     if (isNew || changedPlan) {
       await this.billingMail.sendActivated(
-        event.userId!,
+        userId,
         plan,
         seatsFor(plan),
         event.renewsAt ?? null,
@@ -261,11 +310,11 @@ export class BillingService {
    * `active` with `cancel_at_period_end` set until it genuinely lapses.
    * SubscriptionSweeperService is what flips both at `renewsAt`.
    */
-  private async cancel(event: BillingEvent): Promise<void> {
+  private async cancel(event: BillingEvent, userId: string): Promise<void> {
     // Only rows not already flagged, so a repeated cancellation webhook cannot
     // produce a second confirmation. The count is the transition.
     const { count } = await this.prisma.subscription.updateMany({
-      where: { userId: event.userId!, cancelAtPeriodEnd: false },
+      where: { userId, cancelAtPeriodEnd: false },
       data: {
         cancelAtPeriodEnd: true,
         ...(event.renewsAt ? { renewsAt: event.renewsAt } : {}),
@@ -275,13 +324,22 @@ export class BillingService {
     if (count === 0) return;
 
     const subscription = await this.prisma.subscription.findUnique({
-      where: { userId: event.userId! },
+      where: { userId },
       select: { plan: true, renewsAt: true },
     });
 
     if (subscription) {
+      if (!subscription.renewsAt) {
+        // Not fatal — the sweeper falls back to a grace period — but it means
+        // the cancellation email cannot name the date access ends, and that is
+        // worth seeing in the logs rather than inferring from a vague email.
+        this.logger.warn(
+          `Cancelled ${userId} with no period end recorded; falling back to grace period`,
+        );
+      }
+
       await this.billingMail.sendCancelled(
-        event.userId!,
+        userId,
         subscription.plan,
         subscription.renewsAt,
       );

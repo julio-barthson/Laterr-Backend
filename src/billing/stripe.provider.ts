@@ -29,6 +29,28 @@ interface StripeEvent {
   data?: { object?: Record<string, unknown> };
 }
 
+/**
+ * When the current paid period ends, in Unix seconds.
+ *
+ * Stripe moved `current_period_end` off the subscription and onto each
+ * subscription *item* in the 2025-03-31 basil API version. We pin no
+ * `Stripe-Version`, so which shape arrives depends on the account's default —
+ * and a new account gets the newer one, where reading the subscription field
+ * alone yields `undefined` forever. Both are read so either version works.
+ *
+ * Items first: on the versions that have both, the item is the authoritative
+ * one. Only single-price subscriptions are sold here, so the first item is the
+ * whole subscription.
+ */
+function currentPeriodEnd(object: Record<string, unknown>): unknown {
+  const items = (object.items ?? {}) as {
+    data?: Array<Record<string, unknown>>;
+  };
+  const fromItem = items.data?.[0]?.current_period_end;
+
+  return fromItem ?? object.current_period_end;
+}
+
 @Injectable()
 export class StripeProvider implements BillingProviderAdapter {
   private readonly logger = new Logger(StripeProvider.name);
@@ -156,7 +178,7 @@ export class StripeProvider implements BillingProviderAdapter {
           ...base,
           kind: active ? 'subscription_active' : 'subscription_cancelled',
           subscriptionId: object.id as string | undefined,
-          renewsAt: this.toDate(object.current_period_end),
+          renewsAt: this.toDate(currentPeriodEnd(object)),
         };
       }
 
@@ -165,6 +187,7 @@ export class StripeProvider implements BillingProviderAdapter {
           ...base,
           kind: 'subscription_cancelled',
           subscriptionId: object.id as string | undefined,
+          renewsAt: this.toDate(currentPeriodEnd(object)),
         };
 
       case 'invoice.payment_failed':

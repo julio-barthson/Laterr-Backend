@@ -37,6 +37,26 @@ function scalar(value: unknown): string {
 }
 
 /**
+ * The subscription code, wherever this event shape happens to keep it.
+ *
+ * Subscription and charge events carry `subscription_code` at the top of
+ * `data`; invoice events nest the whole subscription object under
+ * `data.subscription` instead. Reading only the flat field left every
+ * `invoice.payment_failed` with no subscription id — and therefore nothing to
+ * attribute it to once metadata is absent, which on renewal invoices it is.
+ */
+function subscriptionCode(data: Record<string, unknown>): string | undefined {
+  const flat = data.subscription_code;
+
+  if (typeof flat === 'string') return flat;
+
+  const nested = (data.subscription ?? {}) as Record<string, unknown>;
+  const code = nested.subscription_code;
+
+  return typeof code === 'string' ? code : undefined;
+}
+
+/**
  * Paystack: cards, bank transfer and mobile money across Africa.
  *
  * Two differences from Stripe worth knowing. Its webhooks are signed with the
@@ -106,12 +126,15 @@ export class PaystackProvider implements BillingProviderAdapter {
     const metadata = (data.metadata ?? {}) as Record<string, string>;
     const customer = (data.customer ?? {}) as Record<string, unknown>;
 
+    const code = subscriptionCode(data);
+
     const base = {
       // Paystack does not send a stable event id on every hook. The reference
-      // is unique per transaction and the subscription code per subscription,
-      // so combining them with the event name gives a key that is stable across
-      // retries of the *same* delivery without colliding across deliveries.
-      externalId: `${type}:${scalar(data.reference) || scalar(data.subscription_code) || scalar(data.id)}`,
+      // is unique per transaction, the invoice code per invoice and the
+      // subscription code per subscription, so combining them with the event
+      // name gives a key that is stable across retries of the *same* delivery
+      // without colliding across deliveries.
+      externalId: `${type}:${scalar(data.reference) || scalar(data.invoice_code) || code || scalar(data.id)}`,
       rawType: type,
       userId: metadata.userId,
       plan: this.planFrom(metadata.plan),
@@ -124,7 +147,7 @@ export class PaystackProvider implements BillingProviderAdapter {
         return {
           ...base,
           kind: 'subscription_active',
-          subscriptionId: data.subscription_code as string | undefined,
+          subscriptionId: code,
           renewsAt: this.toDate(data.next_payment_date),
         };
 
@@ -133,7 +156,7 @@ export class PaystackProvider implements BillingProviderAdapter {
         return {
           ...base,
           kind: 'subscription_cancelled',
-          subscriptionId: data.subscription_code as string | undefined,
+          subscriptionId: code,
           renewsAt: this.toDate(data.next_payment_date),
         };
 
@@ -141,7 +164,7 @@ export class PaystackProvider implements BillingProviderAdapter {
         return {
           ...base,
           kind: 'payment_failed',
-          subscriptionId: data.subscription_code as string | undefined,
+          subscriptionId: code,
         };
 
       default:
