@@ -21,7 +21,7 @@ export class RolesService {
 
   /** Whether the caller's plan unlocks role requests. */
   access(actorId: string) {
-    return this.plans.check(actorId);
+    return this.plans.check(actorId, 'roles');
   }
 
   listMyRoles(actorId: string) {

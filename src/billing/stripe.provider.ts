@@ -76,7 +76,12 @@ export class StripeProvider implements BillingProviderAdapter {
       mode: 'subscription',
       'line_items[0][price]': request.priceId,
       'line_items[0][quantity]': '1',
-      success_url: request.successUrl,
+      // Stripe substitutes the template on the redirect, which is the only way
+      // the app learns which session the returning customer just paid for.
+      // `verifyReturn` needs it; without it the app can do nothing but wait for
+      // a webhook. The braces are percent-encoded by URLSearchParams and
+      // decoded by Stripe before substitution, so the template still matches.
+      success_url: `${request.successUrl}&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: request.cancelUrl,
       customer_email: request.email,
       // Stripe echoes this on the session; it is the tie back to our user.
@@ -202,6 +207,77 @@ export class StripeProvider implements BillingProviderAdapter {
     }
   }
 
+  /**
+   * Pull one checkout session back from Stripe and read it as an activation.
+   *
+   * The session id reaches us because `createCheckout` puts Stripe's
+   * `{CHECKOUT_SESSION_ID}` template on the success URL — Stripe substitutes it
+   * on the redirect, so the customer arrives back carrying the id of the thing
+   * they just paid for.
+   *
+   * The subscription is expanded rather than fetched separately: the session
+   * alone holds only its id, and `renewsAt` lives on the subscription's items.
+   * Without it the sweeper has no period end to work from.
+   *
+   * Unlike Paystack, the id here cannot match the eventual webhook's — that is
+   * a Stripe-generated `evt_…` we have no way to predict — so both may be
+   * applied. Harmless: `activate` is an upsert and its email is guarded on the
+   * transition, so the second one changes nothing and sends nothing.
+   */
+  async verifyReturn(sessionId: string): Promise<BillingEvent | null> {
+    const session = await this.get<Record<string, unknown>>(
+      `/checkout/sessions/${encodeURIComponent(sessionId)}?expand[]=subscription`,
+    );
+
+    // 'unpaid' covers a session still processing and one that never completed.
+    if (session.payment_status !== 'paid' && session.status !== 'complete') {
+      return null;
+    }
+
+    const metadata = (session.metadata ?? {}) as Record<string, string>;
+
+    // Expanded when Stripe returned the object, a bare id string when the
+    // expansion was dropped — read both so a missing expansion degrades to no
+    // renewsAt rather than a crash.
+    const subscription =
+      typeof session.subscription === 'object' && session.subscription !== null
+        ? (session.subscription as Record<string, unknown>)
+        : undefined;
+
+    const subscriptionId =
+      (subscription?.id as string | undefined) ??
+      (typeof session.subscription === 'string'
+        ? session.subscription
+        : undefined);
+
+    return {
+      externalId: `checkout.session.completed:${sessionId}`,
+      rawType: 'checkout.session.completed',
+      kind: 'subscription_active',
+      userId:
+        metadata.userId ?? (session.client_reference_id as string | undefined),
+      plan: this.planFrom(metadata.plan),
+      customerId: this.customerId(session.customer),
+      subscriptionId,
+      renewsAt: subscription
+        ? this.toDate(currentPeriodEnd(subscription))
+        : undefined,
+    };
+  }
+
+  /** `customer` is an id, or the whole object when something expanded it. */
+  private customerId(value: unknown): string | undefined {
+    if (typeof value === 'string') return value;
+
+    if (typeof value === 'object' && value !== null) {
+      const id = (value as Record<string, unknown>).id;
+
+      return typeof id === 'string' ? id : undefined;
+    }
+
+    return undefined;
+  }
+
   async cancelAtPeriodEnd(subscriptionId: string): Promise<void> {
     await this.post(
       `/subscriptions/${encodeURIComponent(subscriptionId)}`,
@@ -210,13 +286,24 @@ export class StripeProvider implements BillingProviderAdapter {
   }
 
   private async post<T>(path: string, form: URLSearchParams): Promise<T> {
-    const response = await fetch(`${API}${path}`, {
+    return this.request<T>(path, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.secretKey ?? ''}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
+    });
+  }
+
+  private async get<T>(path: string): Promise<T> {
+    return this.request<T>(path, { method: 'GET' });
+  }
+
+  private async request<T>(path: string, init: RequestInit): Promise<T> {
+    const response = await fetch(`${API}${path}`, {
+      ...init,
+      headers: {
+        ...init.headers,
+        Authorization: `Bearer ${this.secretKey ?? ''}`,
+      },
     });
 
     const body = (await response.json()) as T & {

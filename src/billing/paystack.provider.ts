@@ -173,6 +173,49 @@ export class PaystackProvider implements BillingProviderAdapter {
   }
 
   /**
+   * Pull one transaction back from Paystack and read it as an activation.
+   *
+   * Paystack appends `?trxref=…&reference=…` to the callback URL, so the
+   * reference is in hand the moment the customer lands back on the app — this
+   * turns that into the same `subscription_active` event the webhook would have
+   * produced.
+   *
+   * The `externalId` is deliberately identical to the one `parseEvent` builds
+   * for `charge.success`. That is what makes this safe to race: whichever of
+   * the two arrives second hits the WebhookEvent unique index and is discarded,
+   * so a customer is never granted a second period for one payment.
+   *
+   * A transaction verifies as `success` before the subscription exists, so
+   * there is often no subscription code here yet. That is why `activate` leaves
+   * the stored processor ids alone when an event carries none — the
+   * `subscription.create` webhook fills them in afterwards.
+   */
+  async verifyReturn(reference: string): Promise<BillingEvent | null> {
+    const body = await this.get<{ data?: Record<string, unknown> }>(
+      `/transaction/verify/${encodeURIComponent(reference)}`,
+    );
+
+    const data = body.data ?? {};
+
+    // 'abandoned', 'failed', 'ongoing' — all mean "no plan yet", not an error.
+    if (data.status !== 'success') return null;
+
+    const metadata = (data.metadata ?? {}) as Record<string, string>;
+    const customer = (data.customer ?? {}) as Record<string, unknown>;
+
+    return {
+      externalId: `charge.success:${scalar(data.reference) || reference}`,
+      rawType: 'charge.success',
+      kind: 'subscription_active',
+      userId: metadata.userId,
+      plan: this.planFrom(metadata.plan),
+      customerId: customer.customer_code as string | undefined,
+      subscriptionId: subscriptionCode(data),
+      renewsAt: this.toDate(data.next_payment_date),
+    };
+  }
+
+  /**
    * Paystack cancels by *disabling* a subscription, which needs the email token
    * alongside the code. The token is fetched rather than stored: it is a
    * credential, and keeping it would be one more secret at rest for no gain.

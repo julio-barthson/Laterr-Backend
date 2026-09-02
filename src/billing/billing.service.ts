@@ -1,8 +1,10 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   Logger,
   ServiceUnavailableException,
+  type OnApplicationBootstrap,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
@@ -18,6 +20,7 @@ import type { BillingEvent, BillingProviderAdapter } from './billing-provider';
 import { PaystackProvider } from './paystack.provider';
 import {
   PLANS,
+  PURCHASABLE_TIERS,
   priceEnvKey,
   priceMinor,
   seatsFor,
@@ -27,7 +30,7 @@ import {
 import { StripeProvider } from './stripe.provider';
 
 @Injectable()
-export class BillingService {
+export class BillingService implements OnApplicationBootstrap {
   private readonly logger = new Logger(BillingService.name);
 
   constructor(
@@ -37,6 +40,51 @@ export class BillingService {
     private readonly paystack: PaystackProvider,
     private readonly billingMail: BillingMailService,
   ) {}
+
+  /**
+   * Say at boot which processors can actually take money.
+   *
+   * A processor missing one key is indistinguishable at runtime from one that
+   * was never meant to be enabled: `configured` is false either way, the
+   * catalogue reports it unavailable, and the buy button quietly routes past
+   * it. That is fine as a deliberate choice and invisible as a mistake — a
+   * deployment with a full set of price ids and no secret key alongside them is
+   * the second, and worth one line in the log.
+   */
+  onApplicationBootstrap(): void {
+    const capabilities = this.capabilities();
+    const live = Object.entries(capabilities)
+      .filter(([, ok]) => ok)
+      .map(([name]) => name);
+
+    if (live.length === 0) {
+      this.logger.warn(
+        'No payment processor is configured — nobody can upgrade on this deployment',
+      );
+    } else {
+      this.logger.log(`Payment processors live: ${live.join(', ')}`);
+    }
+
+    for (const [name, ok] of Object.entries(capabilities)) {
+      if (ok) continue;
+
+      // Price ids without keys is the tell: someone set this up and stopped.
+      const configuredPrices = PURCHASABLE_TIERS.some((tier) =>
+        (['monthly', 'yearly'] as const).some(
+          (interval) =>
+            process.env[
+              priceEnvKey(name as 'stripe' | 'paystack', tier, interval)
+            ],
+        ),
+      );
+
+      if (configuredPrices) {
+        this.logger.warn(
+          `${name} has price identifiers but no usable keys, so it is switched off and those prices are ignored`,
+        );
+      }
+    }
+  }
 
   adapter(provider: BillingProvider): BillingProviderAdapter {
     return provider === BillingProvider.stripe ? this.stripe : this.paystack;
@@ -108,6 +156,63 @@ export class BillingService {
         interval: input.interval,
       },
     });
+  }
+
+  /**
+   * Settle a checkout the customer has just come back from.
+   *
+   * Called from the return page rather than by the processor. Everything about
+   * granting a plan used to hang off the webhook alone, which meant it could
+   * not work at all on a machine the processor cannot reach — you paid, came
+   * back, and watched a spinner over a completed transaction. It is also the
+   * only recourse in production when a delivery is late or lost.
+   *
+   * The state is read back from the processor's own API, so this trusts no
+   * input beyond the reference: the client says *which* checkout to look at and
+   * nothing about what it was worth. The plan comes from the metadata we set at
+   * checkout, and the amount was fixed by the price id then.
+   *
+   * `handleEvent` is reused rather than reimplemented, so this shares the
+   * webhook's idempotency: the WebhookEvent insert is what stops a customer
+   * refreshing the return page into a second month of access.
+   */
+  async verifyReturn(input: {
+    userId: string;
+    provider: BillingProvider;
+    reference: string;
+  }): Promise<{ activated: boolean }> {
+    const adapter = this.adapter(input.provider);
+
+    if (!adapter.configured) {
+      throw new ServiceUnavailableException(
+        `${input.provider} is not configured on this deployment.`,
+      );
+    }
+
+    const event = await adapter.verifyReturn(input.reference);
+
+    // Not yet paid. An ordinary answer while a bank transfer settles, so the
+    // caller keeps polling rather than showing a failure.
+    if (!event) return { activated: false };
+
+    // A reference is not a secret and is guessable in neither direction, but
+    // it does travel through the browser. Refusing one that belongs to someone
+    // else keeps this endpoint from being a way to poke at other people's
+    // checkouts — and a mismatch is a bug worth seeing, not a thing to serve.
+    if (event.userId && event.userId !== input.userId) {
+      this.logger.warn(
+        `User ${input.userId} tried to verify a ${input.provider} checkout belonging to ${event.userId}`,
+      );
+
+      throw new ForbiddenException('That checkout belongs to another account');
+    }
+
+    // Attributed explicitly for the case where the processor returned no
+    // metadata: `resolveUserId` would otherwise fall back to matching stored
+    // processor ids, and on a *first* purchase there is no row to match yet.
+    await this.handleEvent(input.provider, { ...event, userId: input.userId });
+
+    return { activated: true };
   }
 
   /**
@@ -252,12 +357,15 @@ export class BillingService {
       status: SubStatus.active,
       seats: seatsFor(plan),
       provider,
-      providerCustomerId: event.customerId ?? null,
-      providerSubscriptionId: event.subscriptionId ?? null,
       // Reactivating after a cancellation must clear the flag, or the next
       // period-end sweep would drop a paying customer back to trial.
       cancelAtPeriodEnd: false,
-      // Deliberately absent when the event does not carry one — see below.
+      // All three are deliberately absent when the event does not carry them —
+      // see below.
+      ...(event.customerId ? { providerCustomerId: event.customerId } : {}),
+      ...(event.subscriptionId
+        ? { providerSubscriptionId: event.subscriptionId }
+        : {}),
       ...(event.renewsAt ? { renewsAt: event.renewsAt } : {}),
     };
 
@@ -277,10 +385,24 @@ export class BillingService {
     // here would blank it, and the sweeper treats a cancelled row with no
     // renewsAt as one to expire.
     //
+    // The two processor ids are omitted on the same grounds, which the
+    // return-from-checkout path made load-bearing: a Paystack transaction
+    // verifies as successful before its subscription exists, so `verifyReturn`
+    // produces an activation with no subscription code. Nulling would have
+    // erased the code a `subscription.create` webhook had already stored,
+    // leaving `cancelOwn` with nothing to disable and the customer unable to
+    // cancel their own plan.
+    //
     // On create there is nothing to preserve, so an explicit null is correct.
     await this.prisma.subscription.upsert({
       where: { userId },
-      create: { userId, renewsAt: null, ...data },
+      create: {
+        userId,
+        renewsAt: null,
+        providerCustomerId: null,
+        providerSubscriptionId: null,
+        ...data,
+      },
       update: data,
     });
 

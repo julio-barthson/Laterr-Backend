@@ -4,6 +4,7 @@ import {
   Injectable,
 } from '@nestjs/common';
 
+import { seatsFor } from '../billing/plans';
 import { AppRole } from '../generated/prisma/enums';
 import { mutateOwned, requireFound } from '../common/ownership';
 import { PrismaService } from '../prisma/prisma.service';
@@ -335,6 +336,11 @@ export class AdminService {
    * Sets a plan by hand. The original called `.update()`, which silently
    * succeeds against zero rows — a user with no subscription row would have
    * looked updated and stayed on trial. This 404s instead.
+   *
+   * `seats` is recomputed from the plan rather than left as it was. Entitlement
+   * checks all call `seatsFor(plan)` so the stored column does not gate
+   * anything, but it is what this console displays back — granting Business by
+   * hand and still reading "1 seat" makes an operator think the grant failed.
    */
   async updateSubscription(
     actorId: string,
@@ -347,7 +353,11 @@ export class AdminService {
       () =>
         this.prisma.subscription.updateMany({
           where: { userId },
-          data: { plan: dto.plan, status: dto.status },
+          data: {
+            plan: dto.plan,
+            status: dto.status,
+            seats: seatsFor(dto.plan),
+          },
         }),
       'Subscription',
     );

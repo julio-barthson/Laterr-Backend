@@ -2,6 +2,7 @@ import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
   IsEnum,
+  IsUUID,
   IsISO8601,
   IsNumber,
   IsOptional,
@@ -10,6 +11,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 
 import { trim } from '../../common/transforms';
@@ -96,4 +98,17 @@ export class CreateScheduleDto {
 export class UpdateScheduleStatusDto {
   @IsEnum(ScheduleStatus)
   status!: ScheduleStatus;
+}
+
+/**
+ * Share a schedule into a workspace, or unshare it.
+ *
+ * Null is the un-share, and it has to be explicitly allowed rather than merely
+ * optional — `@IsOptional()` skips validation for null as well as undefined,
+ * which would let any junk through on the clearing path.
+ */
+export class SetScheduleWorkspaceDto {
+  @IsUUID()
+  @ValidateIf((_object, value) => value !== null)
+  workspaceId!: string | null;
 }

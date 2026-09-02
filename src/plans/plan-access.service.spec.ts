@@ -7,6 +7,9 @@ const OWNER = 'owner-1';
 
 function makeService(options: {
   plan?: string | null;
+  status?: string;
+  /** Platform roles held by the caller, which bypass the plan entirely. */
+  roles?: string[];
   members?: number;
   pendingInvites?: number;
   workspaceMissing?: boolean;
@@ -20,11 +23,14 @@ function makeService(options: {
         ),
     },
     subscription: {
-      findUnique: jest
-        .fn()
-        .mockResolvedValue(
-          options.plan === null ? null : { plan: options.plan ?? 'business' },
-        ),
+      findUnique: jest.fn().mockResolvedValue(
+        options.plan === null
+          ? null
+          : {
+              plan: options.plan ?? 'business',
+              status: options.status ?? 'active',
+            },
+      ),
     },
     workspaceMember: {
       count: jest.fn().mockResolvedValue(options.members ?? 0),
@@ -32,7 +38,11 @@ function makeService(options: {
     workspaceInvite: {
       count: jest.fn().mockResolvedValue(options.pendingInvites ?? 0),
     },
-    userRole: { findMany: jest.fn().mockResolvedValue([]) },
+    userRole: {
+      findMany: jest
+        .fn()
+        .mockResolvedValue((options.roles ?? []).map((role) => ({ role }))),
+    },
   };
 
   return {
@@ -141,6 +151,101 @@ describe('assertSeatAvailable', () => {
 
     await expect(service.assertSeatAvailable(WORKSPACE)).rejects.toMatchObject({
       response: { error: 'SEAT_LIMIT', usage: { limit: 1, used: 1 } },
+    });
+  });
+});
+
+describe('check — Teams starts at Family', () => {
+  it('lets a Family plan into Teams', async () => {
+    // The bug this replaced: Family is sold four seats and could not open a
+    // workspace to spend them in, so it saw the same wall as a free trial.
+    const { service } = makeService({ plan: 'family' });
+
+    await expect(service.check(OWNER, 'teams')).resolves.toMatchObject({
+      allowed: true,
+    });
+    await expect(service.assertTeams(OWNER)).resolves.toBeUndefined();
+  });
+
+  it('still keeps Roles on Business', async () => {
+    // A role request needs an admin to approve it. A household has none.
+    const { service } = makeService({ plan: 'family' });
+
+    await expect(service.check(OWNER, 'roles')).resolves.toMatchObject({
+      allowed: false,
+    });
+    await expect(service.assertRoles(OWNER)).rejects.toThrow(
+      ForbiddenException,
+    );
+  });
+
+  it('keeps Individual out of both', async () => {
+    const { service } = makeService({ plan: 'individual' });
+
+    await expect(service.check(OWNER, 'teams')).resolves.toMatchObject({
+      allowed: false,
+    });
+    await expect(service.check(OWNER, 'roles')).resolves.toMatchObject({
+      allowed: false,
+    });
+  });
+
+  it('lets Business into both', async () => {
+    const { service } = makeService({ plan: 'business' });
+
+    await expect(service.check(OWNER, 'teams')).resolves.toMatchObject({
+      allowed: true,
+    });
+    await expect(service.check(OWNER, 'roles')).resolves.toMatchObject({
+      allowed: true,
+    });
+  });
+
+  it('names the cheapest plan that would unlock each feature', async () => {
+    // What the paywall renders. Derived from the same lists the check uses, so
+    // it cannot advertise a plan that would not actually work.
+    const { service } = makeService({ plan: 'trial' });
+
+    await expect(service.check(OWNER, 'teams')).resolves.toMatchObject({
+      requires: 'family',
+    });
+    await expect(service.check(OWNER, 'roles')).resolves.toMatchObject({
+      requires: 'business',
+    });
+  });
+
+  it('refuses a Family plan whose payment has failed', async () => {
+    // Plan and status are independent axes: the right plan in the wrong state
+    // is still no.
+    const { service } = makeService({ plan: 'family', status: 'past_due' });
+
+    await expect(service.check(OWNER, 'teams')).resolves.toMatchObject({
+      allowed: false,
+      plan: 'family',
+      status: 'past_due',
+    });
+  });
+
+  it('treats a missing subscription as trial and refuses it', async () => {
+    const { service } = makeService({ plan: null });
+
+    await expect(service.check(OWNER, 'teams')).resolves.toMatchObject({
+      allowed: false,
+      plan: 'trial',
+      status: 'inactive',
+    });
+  });
+
+  it('lets a platform admin past both gates regardless of plan', async () => {
+    const { service } = makeService({ plan: 'trial', roles: ['admin'] });
+
+    await expect(service.check(OWNER, 'teams')).resolves.toMatchObject({
+      allowed: true,
+      bypass: true,
+    });
+    await expect(service.check(OWNER, 'roles')).resolves.toMatchObject({
+      allowed: true,
+      bypass: true,
     });
   });
 });

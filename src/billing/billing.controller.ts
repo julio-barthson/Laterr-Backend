@@ -19,7 +19,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Public } from '../auth/decorators/public.decorator';
 import { BillingProvider } from '../generated/prisma/enums';
 import { BillingService } from './billing.service';
-import { CreateCheckoutDto } from './dto/billing.dto';
+import { CreateCheckoutDto, VerifyReturnDto } from './dto/billing.dto';
 
 @Controller('billing')
 export class BillingController {
@@ -43,6 +43,21 @@ export class BillingController {
       provider: dto.provider,
       tier: dto.tier,
       interval: dto.interval,
+    });
+  }
+
+  /**
+   * Settle a checkout on return, without waiting for the webhook.
+   *
+   * Authenticated and rate limited by the default guard: it makes an outbound
+   * call to the processor per request, so it is not somewhere to allow a flood.
+   */
+  @Post('verify')
+  verify(@CurrentUser() user: AuthenticatedUser, @Body() dto: VerifyReturnDto) {
+    return this.billing.verifyReturn({
+      userId: user.id,
+      provider: dto.provider,
+      reference: dto.reference,
     });
   }
 

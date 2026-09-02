@@ -67,6 +67,27 @@ export interface BillingProviderAdapter {
   /** Translate a verified delivery into our own vocabulary. */
   parseEvent(payload: unknown): BillingEvent;
 
+  /**
+   * Ask the processor directly what happened to one checkout.
+   *
+   * The webhook is still the source of truth; this is the fallback for when it
+   * has not arrived. It cannot arrive at all against a laptop, and in
+   * production it can be minutes late or lost entirely — either way the
+   * customer is already back on `/settings?billing=success` watching a spinner
+   * over a payment that has genuinely cleared.
+   *
+   * `reference` is whatever the processor put on the return URL: a Paystack
+   * transaction reference, a Stripe checkout session id. Pulling the state back
+   * over an authenticated API call is as trustworthy as a signed delivery — the
+   * bytes come from the processor either way — and the returned event is fed
+   * through the same idempotent handler, so whichever wins the race, the second
+   * one is a no-op.
+   *
+   * Returns null when the checkout has not been paid. That is the ordinary
+   * "still processing" answer, not an error.
+   */
+  verifyReturn(reference: string): Promise<BillingEvent | null>;
+
   /** Stop a subscription renewing, keeping access until the period ends. */
   cancelAtPeriodEnd(subscriptionId: string): Promise<void>;
 }

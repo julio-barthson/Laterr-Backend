@@ -8,8 +8,59 @@ import { seatsFor } from '../billing/plans';
 import { PlanTier, SubStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 
-/** Plans that unlock Teams and Role requests. */
-const BUSINESS_PLANS: PlanTier[] = [PlanTier.business, PlanTier.enterprise];
+/**
+ * Plans that unlock shared workspaces.
+ *
+ * Family belongs here. It is sold as "up to 4 seats" and `seatsFor` grants
+ * them, but Teams was gated on Business alone — so a Family customer paid for
+ * four seats, got the same locked page as someone who had never paid at all,
+ * and the `family` workspace kind was unreachable. Seats a plan cannot spend
+ * are not a feature.
+ */
+const TEAM_PLANS: PlanTier[] = [
+  PlanTier.family,
+  PlanTier.business,
+  PlanTier.enterprise,
+];
+
+/**
+ * Plans that unlock role requests.
+ *
+ * Business and above, deliberately not Family. A role request is an
+ * approval workflow aimed at an organisation with an admin to approve it; a
+ * four-person household has nobody to escalate to.
+ */
+const ROLE_PLANS: PlanTier[] = [PlanTier.business, PlanTier.enterprise];
+
+/** The two plan-gated features, and what each costs. */
+export type GatedFeature = 'teams' | 'roles';
+
+const PLANS_FOR: Record<GatedFeature, PlanTier[]> = {
+  teams: TEAM_PLANS,
+  roles: ROLE_PLANS,
+};
+
+/**
+ * The cheapest plan that unlocks a feature, for the paywall to name.
+ *
+ * Derived from the lists above rather than written out beside them, so the
+ * wall cannot end up advertising a different plan from the one the check
+ * enforces. Order matters: these are cheapest-first.
+ */
+const UPGRADE_ORDER: PlanTier[] = [
+  PlanTier.individual,
+  PlanTier.family,
+  PlanTier.business,
+  PlanTier.enterprise,
+];
+
+function cheapestPlanFor(feature: GatedFeature): PlanTier {
+  const allowed = PLANS_FOR[feature];
+
+  return (
+    UPGRADE_ORDER.find((plan) => allowed.includes(plan)) ?? PlanTier.business
+  );
+}
 
 /**
  * Subscription states counted as paying. `trialing` is included, matching the
@@ -23,21 +74,29 @@ export interface PlanAccess {
   status: SubStatus | 'inactive';
   /** True when access comes from a platform role rather than the plan. */
   bypass: boolean;
+  /** Cheapest plan that would unlock this feature, for the paywall to name. */
+  requires: PlanTier;
 }
 
 /**
- * Shared Business-plan gate for Teams and Role requests.
+ * Plan gate for Teams and Role requests.
  *
- * Note the two axes are independent: the *plan* must be business or enterprise
- * AND the *status* must be active or trialing. A `trial` plan never qualifies
- * however healthy its status, which is why a fresh account cannot create a
- * workspace.
+ * Note the two axes are independent: the *plan* must be one that includes the
+ * feature AND the *status* must be active or trialing. A `trial` plan never
+ * qualifies however healthy its status, which is why a fresh account cannot
+ * create a workspace.
+ *
+ * The two features no longer share one list — Teams starts at Family, Roles at
+ * Business — so every entry point names which one it is asking about.
  */
 @Injectable()
 export class PlanAccessService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async check(actorId: string): Promise<PlanAccess> {
+  async check(
+    actorId: string,
+    feature: GatedFeature = 'teams',
+  ): Promise<PlanAccess> {
     const [roles, subscription] = await Promise.all([
       this.prisma.userRole.findMany({
         where: { userId: actorId, role: { in: ['admin', 'owner'] } },
@@ -55,19 +114,25 @@ export class PlanAccessService {
 
     const allowed =
       bypass ||
-      (BUSINESS_PLANS.includes(plan) &&
+      (PLANS_FOR[feature].includes(plan) &&
         ACTIVE_STATUSES.includes(status as SubStatus));
 
-    return { allowed, plan, status, bypass };
+    return {
+      allowed,
+      plan,
+      status,
+      bypass,
+      requires: cheapestPlanFor(feature),
+    };
   }
 
   async assertTeams(actorId: string): Promise<void> {
-    const access = await this.check(actorId);
+    const access = await this.check(actorId, 'teams');
 
     if (!access.allowed) {
       throw new ForbiddenException({
         message:
-          'Teams are available on the Business plan. Upgrade to create or join a workspace.',
+          'Teams are available on the Family plan and above. Upgrade to create or join a workspace.',
         error: 'PLAN_REQUIRED',
         access,
       });
@@ -75,7 +140,7 @@ export class PlanAccessService {
   }
 
   async assertRoles(actorId: string): Promise<void> {
-    const access = await this.check(actorId);
+    const access = await this.check(actorId, 'roles');
 
     if (!access.allowed) {
       throw new ForbiddenException({

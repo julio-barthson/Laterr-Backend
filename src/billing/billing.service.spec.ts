@@ -9,7 +9,13 @@ class UniqueViolation extends Error {
   code = 'P2002';
 }
 
-function makeService(options: { seenEventIds?: string[] } = {}) {
+function makeService(
+  options: {
+    seenEventIds?: string[];
+    /** What the processor reports when asked about a returning checkout. */
+    verifyReturn?: BillingEvent | null;
+  } = {},
+) {
   const seen = new Set(options.seenEventIds ?? []);
   const upserts: Array<Record<string, unknown>> = [];
   const updates: Array<Record<string, unknown>> = [];
@@ -52,7 +58,15 @@ function makeService(options: { seenEventIds?: string[] } = {}) {
   };
 
   const config = { get: jest.fn(() => 'http://localhost:3000') };
-  const adapter = { configured: true, cancelAtPeriodEnd: jest.fn() };
+  const adapter = {
+    configured: true,
+    cancelAtPeriodEnd: jest.fn(),
+    verifyReturn: jest
+      .fn()
+      .mockResolvedValue(
+        options.verifyReturn === undefined ? null : options.verifyReturn,
+      ),
+  };
 
   // Email is a side effect of these transitions, not part of what they assert.
   // A stub keeps the existing cases focused on the state machine; the sends
@@ -73,7 +87,7 @@ function makeService(options: { seenEventIds?: string[] } = {}) {
     billingMail as never,
   );
 
-  return { service, prisma, upserts, updates, billingMail };
+  return { service, prisma, upserts, updates, billingMail, adapter };
 }
 
 function event(overrides: Partial<BillingEvent> = {}): BillingEvent {
@@ -438,5 +452,136 @@ describe('billing emails fire on transitions, not on every webhook', () => {
     );
 
     expect(billingMail.sendCancelled).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('verifyReturn — settling a checkout on the way back', () => {
+  it('activates without waiting for a webhook', async () => {
+    // The whole point: nothing can reach a local API, so the webhook that
+    // normally grants the plan never arrives and the upgrade looks inert.
+    const { service, prisma } = makeService({
+      verifyReturn: event({ externalId: 'charge.success:ref_1' }),
+    });
+
+    await expect(
+      service.verifyReturn({
+        userId: USER,
+        provider: BillingProvider.paystack,
+        reference: 'ref_1',
+      }),
+    ).resolves.toEqual({ activated: true });
+
+    expect(prisma.subscription.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports an unpaid checkout as not activated rather than failing', async () => {
+    // A bank transfer that has not settled is the ordinary case, not an error:
+    // the page keeps polling on this answer.
+    const { service, prisma } = makeService({ verifyReturn: null });
+
+    await expect(
+      service.verifyReturn({
+        userId: USER,
+        provider: BillingProvider.paystack,
+        reference: 'ref_pending',
+      }),
+    ).resolves.toEqual({ activated: false });
+
+    expect(prisma.subscription.upsert).not.toHaveBeenCalled();
+  });
+
+  it('does not grant a second period when the webhook lands too', async () => {
+    // Paystack's verify path builds the same externalId `charge.success:<ref>`
+    // that parseEvent builds, so the race resolves through the unique index.
+    const settled = event({ externalId: 'charge.success:ref_2' });
+    const { service, prisma } = makeService({ verifyReturn: settled });
+
+    await service.verifyReturn({
+      userId: USER,
+      provider: BillingProvider.paystack,
+      reference: 'ref_2',
+    });
+
+    await expect(
+      service.handleEvent(BillingProvider.paystack, settled),
+    ).resolves.toEqual({ handled: false });
+
+    expect(prisma.subscription.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a reference belonging to somebody else', async () => {
+    const { service, prisma } = makeService({
+      verifyReturn: event({ userId: 'somebody-else' }),
+    });
+
+    await expect(
+      service.verifyReturn({
+        userId: USER,
+        provider: BillingProvider.stripe,
+        reference: 'cs_someone_else',
+      }),
+    ).rejects.toThrow(/another account/);
+
+    expect(prisma.subscription.upsert).not.toHaveBeenCalled();
+  });
+
+  it('attributes a checkout the processor returned no metadata for', async () => {
+    // First purchase, no metadata echoed back: there is no subscription row to
+    // match on yet, so the caller's own id is the only thing left to use.
+    const { service, upserts } = makeService({
+      verifyReturn: event({ userId: undefined, plan: 'business' }),
+    });
+
+    await service.verifyReturn({
+      userId: USER,
+      provider: BillingProvider.stripe,
+      reference: 'cs_no_metadata',
+    });
+
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]).toMatchObject({ plan: 'business' });
+  });
+
+  it('refuses when the processor is not configured', async () => {
+    const { service, adapter } = makeService();
+
+    adapter.configured = false;
+
+    await expect(
+      service.verifyReturn({
+        userId: USER,
+        provider: BillingProvider.stripe,
+        reference: 'cs_1',
+      }),
+    ).rejects.toThrow(/not configured/);
+  });
+});
+
+describe('activate — preserving processor ids', () => {
+  it('does not erase a stored subscription code with an event that has none', async () => {
+    // A Paystack transaction verifies as successful before its subscription
+    // exists, so the return path produces an activation with no code. Nulling
+    // would strand a customer with no way to cancel their own plan.
+    const { service, upserts } = makeService();
+
+    await service.handleEvent(
+      BillingProvider.paystack,
+      event({ subscriptionId: undefined, customerId: undefined }),
+    );
+
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]).not.toHaveProperty('providerSubscriptionId');
+    expect(upserts[0]).not.toHaveProperty('providerCustomerId');
+  });
+
+  it('still writes the ids when the event carries them', async () => {
+    const { service, upserts } = makeService();
+
+    await service.handleEvent(BillingProvider.stripe, event());
+
+    expect(upserts[0]).toMatchObject({
+      providerSubscriptionId: 'sub_ext',
+      providerCustomerId: 'cus_ext',
+    });
   });
 });

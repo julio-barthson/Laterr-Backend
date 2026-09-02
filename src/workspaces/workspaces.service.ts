@@ -698,7 +698,7 @@ export class WorkspacesService {
   }
 
   async access(actorId: string) {
-    return this.plans.check(actorId);
+    return this.plans.check(actorId, 'teams');
   }
 
   /**

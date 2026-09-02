@@ -206,12 +206,12 @@ enum QuestionType {
 /// Replaces Supabase's auth.users. Holds only credentials and identity; every
 /// user-facing attribute lives on Profile, matching the original split.
 model User {
-  id              String    @id @default(uuid()) @db.Uuid
-  email           String    @unique
+  id                String    @id @default(uuid()) @db.Uuid
+  email             String    @unique
   /// Argon2id. Null for accounts created purely through Google OAuth.
-  passwordHash    String?   @map("password_hash")
-  googleId        String?   @unique @map("google_id")
-  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(6)
+  passwordHash      String?   @map("password_hash")
+  googleId          String?   @unique @map("google_id")
+  emailVerifiedAt   DateTime? @map("email_verified_at") @db.Timestamptz(6)
   /// Access tokens issued before this instant are rejected by JwtStrategy.
   ///
   /// Revoking refresh tokens alone cannot end a session immediately: the access
@@ -222,31 +222,31 @@ model User {
   /// Null means no forced cut-off — the common case, so existing sessions are
   /// unaffected by the column being added.
   sessionsValidFrom DateTime? @map("sessions_valid_from") @db.Timestamptz(6)
-  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  profile              Profile?
-  subscription         Subscription?
-  roles                UserRole[]
-  refreshTokens        RefreshToken[]
-  passwordResetTokens  PasswordResetToken[]
+  profile                 Profile?
+  subscription            Subscription?
+  roles                   UserRole[]
+  refreshTokens           RefreshToken[]
+  passwordResetTokens     PasswordResetToken[]
   emailVerificationTokens EmailVerificationToken[]
-  schedules            Schedule[]
-  followups            Followup[]
-  eventTypes           EventType[]
-  eventQuestions       EventQuestion[]
-  availabilitySchedules AvailabilitySchedule[]
-  availabilityRules    AvailabilityRule[]
-  dateOverrides        DateOverride[]
-  calendarConnections  CalendarConnection[]
-  bookings             Booking[]
-  bookingRequests      BookingRequest[]
-  ownedWorkspaces      Workspace[]
-  workspaceMemberships WorkspaceMember[]
-  sentInvites          WorkspaceInvite[]
-  roleRequests         RoleRequest[]      @relation("RoleRequestSubject")
-  roleRequestDecisions RoleRequest[]      @relation("RoleRequestDecider")
-  aiUsage              AiUsage[]
+  schedules               Schedule[]
+  followups               Followup[]
+  eventTypes              EventType[]
+  eventQuestions          EventQuestion[]
+  availabilitySchedules   AvailabilitySchedule[]
+  availabilityRules       AvailabilityRule[]
+  dateOverrides           DateOverride[]
+  calendarConnections     CalendarConnection[]
+  bookings                Booking[]
+  bookingRequests         BookingRequest[]
+  ownedWorkspaces         Workspace[]
+  workspaceMemberships    WorkspaceMember[]
+  sentInvites             WorkspaceInvite[]
+  roleRequests            RoleRequest[]            @relation("RoleRequestSubject")
+  roleRequestDecisions    RoleRequest[]            @relation("RoleRequestDecider")
+  aiUsage                 AiUsage[]
 
   @@map("users")
 }
@@ -263,20 +263,20 @@ model User {
 /// input for the 5-minute entry, 2x for the 1-hour one); collapsing them would
 /// misprice every chat turn, since `streamChat` uses both.
 model AiUsage {
-  id                String      @id @default(uuid()) @db.Uuid
-  userId            String      @map("user_id") @db.Uuid
-  kind              AiUsageKind
-  model             String
-  inputTokens       Int         @default(0) @map("input_tokens")
-  outputTokens      Int         @default(0) @map("output_tokens")
-  cacheWrite5mTokens Int        @default(0) @map("cache_write_5m_tokens")
-  cacheWrite1hTokens Int        @default(0) @map("cache_write_1h_tokens")
-  cacheReadTokens   Int         @default(0) @map("cache_read_tokens")
+  id                 String      @id @default(uuid()) @db.Uuid
+  userId             String      @map("user_id") @db.Uuid
+  kind               AiUsageKind
+  model              String
+  inputTokens        Int         @default(0) @map("input_tokens")
+  outputTokens       Int         @default(0) @map("output_tokens")
+  cacheWrite5mTokens Int         @default(0) @map("cache_write_5m_tokens")
+  cacheWrite1hTokens Int         @default(0) @map("cache_write_1h_tokens")
+  cacheReadTokens    Int         @default(0) @map("cache_read_tokens")
   /// Billed per search ($10 per 1,000). Web fetch is free and is not counted.
-  webSearchRequests Int         @default(0) @map("web_search_requests")
+  webSearchRequests  Int         @default(0) @map("web_search_requests")
   /// Micro-USD: 1_000_000 = $1.
-  costMicros        Int         @default(0) @map("cost_micros")
-  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  costMicros         Int         @default(0) @map("cost_micros")
+  createdAt          DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -351,14 +351,14 @@ model EmailVerificationToken {
 }
 
 model Profile {
-  id          String      @id @db.Uuid
-  username    String?     @unique
-  displayName String?     @map("display_name")
-  avatarUrl   String?     @map("avatar_url")
-  persona     PersonaType @default(individual)
-  timezone    String?     @default("UTC")
+  id             String      @id @db.Uuid
+  username       String?     @unique
+  displayName    String?     @map("display_name")
+  avatarUrl      String?     @map("avatar_url")
+  persona        PersonaType @default(individual)
+  timezone       String?     @default("UTC")
   /// Never exposed in any public projection — see docs/authorization-matrix.md.
-  phone       String?
+  phone          String?
   /// Opts out of *unprompted* outreach only: post-event check-ins and personal
   /// schedule reminders, which Laterr sends without being asked.
   ///
@@ -366,9 +366,9 @@ model Profile {
   /// confirmation, a password reset or a payment failure is the answer to
   /// something the person just did, and suppressing those would break the
   /// product rather than respect a preference. See MailService.send.
-  outreachOptOut Boolean  @default(false) @map("outreach_opt_out")
-  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+  outreachOptOut Boolean     @default(false) @map("outreach_opt_out")
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   user User @relation(fields: [id], references: [id], onDelete: Cascade)
 
@@ -388,27 +388,27 @@ model UserRole {
 }
 
 model Subscription {
-  id               String    @id @default(uuid()) @db.Uuid
-  userId           String    @unique @map("user_id") @db.Uuid
-  plan             PlanTier  @default(trial)
-  status           SubStatus @default(trialing)
-  seats            Int       @default(1)
+  id     String    @id @default(uuid()) @db.Uuid
+  userId String    @unique @map("user_id") @db.Uuid
+  plan   PlanTier  @default(trial)
+  status SubStatus @default(trialing)
+  seats  Int       @default(1)
 
   /// Which processor holds the live subscription. Null while on trial.
-  provider BillingProvider? @map("provider")
+  provider               BillingProvider? @map("provider")
   /// Processor-side ids. Named generically because a user may be on either
   /// processor — the columns were `stripe_*` before Paystack existed and were
   /// renamed rather than duplicated.
-  providerCustomerId     String? @map("provider_customer_id")
-  providerSubscriptionId String? @map("provider_subscription_id")
+  providerCustomerId     String?          @map("provider_customer_id")
+  providerSubscriptionId String?          @map("provider_subscription_id")
 
   /// Set when the user cancels: they keep access until renewsAt, then drop to
   /// trial. Cancelling must not revoke time already paid for.
   cancelAtPeriodEnd Boolean @default(false) @map("cancel_at_period_end")
 
-  renewsAt         DateTime? @map("renews_at") @db.Timestamptz(6)
-  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  renewsAt  DateTime? @map("renews_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -420,40 +420,55 @@ model Subscription {
 // ---------------------------------------------------------------------------
 
 model Schedule {
-  id          String           @id @default(uuid()) @db.Uuid
-  userId      String           @map("user_id") @db.Uuid
-  category    ScheduleCategory
-  title       String
-  description String?
-  startsAt    DateTime         @map("starts_at") @db.Timestamptz(6)
-  endsAt      DateTime?        @map("ends_at") @db.Timestamptz(6)
-  location    String?
-  meetingUrl  String?          @map("meeting_url")
-  provider    String?
-  amount      Decimal?         @db.Decimal(12, 2)
-  currency    String?          @default("USD")
-  recipient   String?
-  flightNo    String?          @map("flight_no")
-  teamName    String?          @map("team_name")
-  status      ScheduleStatus   @default(upcoming)
+  id             String           @id @default(uuid()) @db.Uuid
+  userId         String           @map("user_id") @db.Uuid
+  category       ScheduleCategory
+  title          String
+  description    String?
+  startsAt       DateTime         @map("starts_at") @db.Timestamptz(6)
+  endsAt         DateTime?        @map("ends_at") @db.Timestamptz(6)
+  location       String?
+  meetingUrl     String?          @map("meeting_url")
+  provider       String?
+  amount         Decimal?         @db.Decimal(12, 2)
+  currency       String?          @default("USD")
+  recipient      String?
+  flightNo       String?          @map("flight_no")
+  teamName       String?          @map("team_name")
+  status         ScheduleStatus   @default(upcoming)
   /// Never functioned as an access boundary in the original — the policy that
   /// referenced it was a tautology and was later removed. UI hint only.
-  confidential Boolean         @default(false)
-  notes       String?
+  confidential   Boolean          @default(false)
+  notes          String?
+  /// Opt-in sharing. Null means private to `userId`, which is the default and
+  /// what every existing row is. When set, every member of that workspace can
+  /// *read* the schedule; writes stay with the owner alone.
+  ///
+  /// Opt-in rather than share-everything because a household workspace is
+  /// exactly where someone schedules a medical appointment or a payment to a
+  /// lawyer. Nothing becomes visible to anyone else without a deliberate act.
+  workspaceId    String?          @map("workspace_id") @db.Uuid
   /// Claim marker for the post-event check-in sweep. Set the moment a follow-up
   /// is claimed, so two instances sweeping at once cannot both draft one.
-  followupSentAt DateTime?     @map("followup_sent_at") @db.Timestamptz(6)
+  followupSentAt DateTime?        @map("followup_sent_at") @db.Timestamptz(6)
   /// Claim marker for the *pre*-event reminder, mirroring Booking.reminderSentAt.
   /// Separate from followupSentAt because the two fire either side of the event
   /// and one column cannot record two independent sends.
-  reminderSentAt DateTime?     @map("reminder_sent_at") @db.Timestamptz(6)
-  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+  reminderSentAt DateTime?        @map("reminder_sent_at") @db.Timestamptz(6)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   followups Followup[]
+  /// SetNull, not Cascade: deleting a workspace must un-share its schedules,
+  /// never delete them. They belong to the people who made them, and a member
+  /// leaving or an owner winding up a team is not a reason to lose their data.
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
 
   @@index([userId, startsAt(sort: Desc)], map: "schedules_user_starts_idx")
+  /// Drives the shared-schedule read: every row shared into the workspaces the
+  /// caller belongs to, in the same order the list renders.
+  @@index([workspaceId, startsAt(sort: Desc)], map: "schedules_workspace_starts_idx")
   /// Drives the sweep's candidate query: unclaimed rows, newest ending first.
   @@index([followupSentAt, endsAt], map: "schedules_followup_sweep_idx")
   /// Mirrors the follow-up sweep index for the reminder sweep, which filters on
@@ -631,31 +646,31 @@ model DateOverride {
 }
 
 model Booking {
-  id              String            @id @default(uuid()) @db.Uuid
-  eventTypeId     String            @map("event_type_id") @db.Uuid
-  hostId          String            @map("host_id") @db.Uuid
-  inviteeName     String            @map("invitee_name")
-  inviteeEmail    String            @map("invitee_email")
-  inviteeTimezone String            @default("UTC") @map("invitee_timezone")
-  startsAt        DateTime          @map("starts_at") @db.Timestamptz(6)
-  endsAt          DateTime          @map("ends_at") @db.Timestamptz(6)
-  status          BookingStatus     @default(confirmed)
-  locationType    EventLocationType @map("location_type")
-  locationDetails String?           @map("location_details")
-  meetingUrl      String?           @map("meeting_url")
+  id                   String            @id @default(uuid()) @db.Uuid
+  eventTypeId          String            @map("event_type_id") @db.Uuid
+  hostId               String            @map("host_id") @db.Uuid
+  inviteeName          String            @map("invitee_name")
+  inviteeEmail         String            @map("invitee_email")
+  inviteeTimezone      String            @default("UTC") @map("invitee_timezone")
+  startsAt             DateTime          @map("starts_at") @db.Timestamptz(6)
+  endsAt               DateTime          @map("ends_at") @db.Timestamptz(6)
+  status               BookingStatus     @default(confirmed)
+  locationType         EventLocationType @map("location_type")
+  locationDetails      String?           @map("location_details")
+  meetingUrl           String?           @map("meeting_url")
   /// Google Calendar event id, when Laterr created one to mint a Meet link.
   /// Null for manual links and for hosts with no connected calendar.
-  externalEventId String?           @map("external_event_id")
+  externalEventId      String?           @map("external_event_id")
   /// Which connection holds that event, so a host with two calendars still
   /// updates the right one on reschedule and cancel.
-  externalConnectionId String?      @map("external_connection_id") @db.Uuid
-  notes           String?
+  externalConnectionId String?           @map("external_connection_id") @db.Uuid
+  notes                String?
   /// The invitee's only credential for cancel/reschedule. Look bookings up by
   /// this alone — pairing it with a caller-supplied id defeats the point.
-  cancelToken     String            @unique @map("cancel_token")
-  reminderSentAt  DateTime?         @map("reminder_sent_at") @db.Timestamptz(6)
-  cancelledAt     DateTime?         @map("cancelled_at") @db.Timestamptz(6)
-  cancelReason    String?           @map("cancel_reason")
+  cancelToken          String            @unique @map("cancel_token")
+  reminderSentAt       DateTime?         @map("reminder_sent_at") @db.Timestamptz(6)
+  cancelledAt          DateTime?         @map("cancelled_at") @db.Timestamptz(6)
+  cancelReason         String?           @map("cancel_reason")
 
   rescheduledFromStartsAt DateTime? @map("rescheduled_from_starts_at") @db.Timestamptz(6)
   rescheduledFromEndsAt   DateTime? @map("rescheduled_from_ends_at") @db.Timestamptz(6)
@@ -718,9 +733,10 @@ model Workspace {
   createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  owner   User              @relation(fields: [ownerId], references: [id], onDelete: Cascade)
-  members WorkspaceMember[]
-  invites WorkspaceInvite[]
+  owner     User              @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  members   WorkspaceMember[]
+  invites   WorkspaceInvite[]
+  schedules Schedule[]
 
   @@map("workspaces")
 }
@@ -794,16 +810,16 @@ model RoleRequest {
 /// subscription twice. The unique constraint is the whole mechanism: the insert
 /// fails on a replay, and the handler stops.
 model WebhookEvent {
-  id         String          @id @default(uuid()) @db.Uuid
-  provider   BillingProvider
+  id          String          @id @default(uuid()) @db.Uuid
+  provider    BillingProvider
   /// The processor's own event id.
-  externalId String          @map("external_id")
-  eventType  String          @map("event_type")
+  externalId  String          @map("external_id")
+  eventType   String          @map("event_type")
   /// Null until handled, so a crash mid-processing can be spotted.
-  processedAt DateTime?      @map("processed_at") @db.Timestamptz(6)
+  processedAt DateTime?       @map("processed_at") @db.Timestamptz(6)
   /// Recorded when handling threw, for replay after a fix.
-  error      String?
-  receivedAt DateTime        @default(now()) @map("received_at") @db.Timestamptz(6)
+  error       String?
+  receivedAt  DateTime        @default(now()) @map("received_at") @db.Timestamptz(6)
 
   @@unique([provider, externalId])
   @@index([receivedAt])
